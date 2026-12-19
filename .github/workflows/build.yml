@@ -1,0 +1,44 @@
+name: Build iOS app
+
+on:
+  push:
+    branches:
+      - "**"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install build tools and Theos
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make perl python3 curl git rsync unzip zip
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          echo "$HOME/theos/bin" >> "$GITHUB_PATH"
+
+      - name: Install iPhoneOS 7.1 SDK
+        run: |
+          git clone --depth 1 https://github.com/guoch/iPhoneOS7.1.sdk.git "$RUNNER_TEMP/iPhoneOS7.1.sdk"
+          mkdir -p "$HOME/theos/sdks"
+          cp -R "$RUNNER_TEMP/iPhoneOS7.1.sdk" "$HOME/theos/sdks/iPhoneOS7.1.sdk"
+
+      - name: Build application
+        run: |
+          make
+          APP_PATH="$(find .theos -type d -name MyiOS7App.app -print -quit)"
+          test -n "$APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/MyiOS7App.app
+          zip -qr MyiOS7App.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyiOS7App
+          path: MyiOS7App.ipa
+          if-no-files-found: error
