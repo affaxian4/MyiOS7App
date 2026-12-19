@@ -68,9 +68,10 @@
 	while ([server hasSuffix:@"/"]) server = [server substringToIndex:[server length] - 1];
 	NSString *username = [self.usernameField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	NSString *password = self.passwordField.text;
+	NSURL *serverURL = [NSURL URLWithString:server];
 	if ([server length] == 0 || [username length] == 0 || [password length] == 0 ||
 		!([server hasPrefix:@"http://"] || [server hasPrefix:@"https://"]) ||
-		[[NSURL URLWithString:server].host length] == 0) {
+		[serverURL.host length] == 0) {
 		[self showError:@"Enter a valid server URL, username, and password."];
 		return;
 	}
