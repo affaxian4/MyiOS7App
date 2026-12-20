@@ -35,4 +35,4 @@ Authenticated API calls use `Authorization: Bearer <access_token>`. Instagram ma
 
 The root Theos project targets armv7 with an iOS 6.0 deployment target and uses manual UIKit layouts, `NSURLConnection`, and `MPMoviePlayerController`. Configure the server URL on the login screen, for example `http://192.168.1.100:5000` on a trusted LAN or your bridge's HTTPS URL. Install TLSFix and the needed root certificate on a device before using a cloud HTTPS bridge.
 
-GitHub Actions installs Theos and the iPhoneOS 7.1 SDK on Ubuntu, builds the app, and publishes `MyiOS7App.ipa` as a workflow artifact. The output is unsigned and must be signed with a suitable certificate/profile before normal device installation.
+GitHub Actions installs Theos and the iPhoneOS 7.1 SDK on Ubuntu, builds the app, and publishes `Instamiko.ipa` as the `Instamiko` workflow artifact. The output is unsigned and must be signed with a suitable certificate/profile before normal device installation.
