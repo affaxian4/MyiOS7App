@@ -1,0 +1,50 @@
+{
+  "feed_items": [
+    {
+      "media_or_ad": {
+        "pk": "fixture-photo-1",
+        "media_type": 1,
+        "caption_text": "Fixture photo",
+        "user": {
+          "username": "fixture_user"
+        },
+        "image_versions2": {
+          "candidates": [
+            {
+              "url": "https://cdninstagram.com/fixture-photo.jpg"
+            }
+          ]
+        },
+        "like_count": 3,
+        "has_liked": false
+      }
+    },
+    {
+      "media_or_ad": {
+        "pk": "fixture-video-2",
+        "media_type": 2,
+        "caption_text": "Fixture video",
+        "user": {
+          "username": "fixture_user"
+        },
+        "image_versions2": {
+          "candidates": [
+            {
+              "url": "https://cdninstagram.com/fixture-video.jpg"
+            }
+          ]
+        },
+        "video_versions": [
+          {
+            "url": "https://scontent.cdninstagram.com/fixture-video.mp4"
+          }
+        ],
+        "like_count": 0,
+        "has_liked": false
+      }
+    }
+  ],
+  "paging_info": {
+    "next_max_id": "fixture-next-page"
+  }
+}

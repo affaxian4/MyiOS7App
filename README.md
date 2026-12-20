@@ -31,6 +31,23 @@ The API is:
 
 Authenticated API calls use `Authorization: Bearer <access_token>`. Instagram may require interactive verification, and `instagrapi` method availability can change; server errors are returned as JSON rather than being hidden by the app.
 
+Bridge failures use a stable error object: `error.code`, `error.message`, and `error.retryable`. Common codes include `challenge_required`, `authentication_required`, `session_expired`, `rate_limited`, `upstream_network_error`, and `upstream_error`. `GET /api/media/<id>` refreshes signed image/video URLs for a previously returned item. Normalized images and videos are proxied under signed `/api/image/<id>` and `/api/video/<id>` URLs.
+
+## Local verification and fixtures
+
+Run the backend fixture check from the repository root after installing the server requirements:
+
+```sh
+python -m venv .venv
+. .venv/bin/activate
+pip install -r server/requirements.txt
+python server/mock_fixture_check.py
+```
+
+The check uses `tests/fixtures/feed.json` with a fake `instagrapi` client and a temporary session/cache directory; it exercises normalization, pagination metadata, signed media proxy/refresh, challenge responses, and expired-session invalidation without contacting Instagram. `APIClient` also accepts in-memory JSON fixtures via `+[APIClient setMockResponses:]`: keys are API paths such as `/api/feed`; values are JSON response objects, or `{ "_status": 429, "_body": { "error": { "code": "rate_limited", "message": "Retry later", "retryable": true } } }` for error cases. Pass `nil` to restore live networking.
+
+Check source formatting/configuration with `git diff --check`, `python -m py_compile server/server.py server/mock_fixture_check.py`, and `ruby -e 'require "yaml"; YAML.load_file(".github/workflows/build.yml")'`. Build locally with Theos and the iPhoneOS 7.1 SDK installed using `make clean all`; the same armv7 compile and IPA packaging is exercised by `.github/workflows/build.yml`.
+
 ## Legacy iOS build
 
 The root Theos project targets armv7 with an iOS 6.0 deployment target and uses manual UIKit layouts, `NSURLConnection`, and `MPMoviePlayerController`. Configure the server URL on the login screen, for example `http://192.168.1.100:5000` on a trusted LAN or your bridge's HTTPS URL. Install TLSFix and the needed root certificate on a device before using a cloud HTTPS bridge.

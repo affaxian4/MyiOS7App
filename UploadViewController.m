@@ -8,6 +8,7 @@
 @property (nonatomic, strong) UIButton *uploadButton;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 @property (nonatomic, strong) UIImage *selectedImage;
+@property (nonatomic, strong) UILabel *statusLabel;
 @end
 
 @implementation UploadViewController
@@ -45,6 +46,13 @@
 	self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleGray];
 	self.spinner.center = CGPointMake(self.view.bounds.size.width / 2.0, 370);
 	[self.view addSubview:self.spinner];
+	self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 394, self.view.bounds.size.width - 40, 64)];
+	self.statusLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+	self.statusLabel.textAlignment = NSTextAlignmentCenter;
+	self.statusLabel.numberOfLines = 0;
+	self.statusLabel.font = [UIFont systemFontOfSize:13];
+	self.statusLabel.textColor = [UIColor darkGrayColor];
+	[self.view addSubview:self.statusLabel];
 }
 
 - (void)choosePhoto
@@ -63,6 +71,8 @@
 {
 	self.selectedImage = info[UIImagePickerControllerOriginalImage];
 	self.preview.image = self.selectedImage;
+	self.statusLabel.text = @"";
+	[self.uploadButton setTitle:@"Upload Photo" forState:UIControlStateNormal];
 	[picker dismissViewControllerAnimated:YES completion:nil];
 }
 
@@ -78,15 +88,22 @@
 		return;
 	}
 	self.uploadButton.enabled = NO;
+	self.statusLabel.text = @"Uploading...";
 	[self.spinner startAnimating];
 	[APIClient uploadImage:self.selectedImage caption:self.captionView.text completion:^(id result, NSError *error) {
 		self.uploadButton.enabled = YES;
 		[self.spinner stopAnimating];
-		if (error != nil) [self showMessage:error.localizedDescription];
+		if (error != nil) {
+			[self.uploadButton setTitle:@"Retry Upload" forState:UIControlStateNormal];
+			self.statusLabel.text = [APIClient messageForError:error];
+			[self showMessage:[APIClient messageForError:error]];
+		}
 		else {
 			self.captionView.text = @"";
 			self.selectedImage = nil;
 			self.preview.image = nil;
+			[self.uploadButton setTitle:@"Upload Photo" forState:UIControlStateNormal];
+			self.statusLabel.text = @"Upload complete.";
 			[self showMessage:@"Photo uploaded."];
 		}
 	}];

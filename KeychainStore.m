@@ -28,19 +28,31 @@
 
 + (BOOL)setString:(NSString *)value forKey:(NSString *)key
 {
-	[self removeValueForKey:key];
 	if (value == nil) {
-		return YES;
+		OSStatus deleteStatus = SecItemDelete((__bridge CFDictionaryRef)[self queryForKey:key]);
+		return deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound;
 	}
 	NSMutableDictionary *query = [self queryForKey:key];
-	query[(__bridge id)kSecValueData] = [value dataUsingEncoding:NSUTF8StringEncoding];
-	return SecItemAdd((__bridge CFDictionaryRef)query, NULL) == errSecSuccess;
+	NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+	NSDictionary *attributes = @{(__bridge id)kSecValueData: data};
+	OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)attributes);
+	if (status == errSecItemNotFound) {
+		query[(__bridge id)kSecValueData] = data;
+		status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
+	}
+	return status == errSecSuccess;
 }
 
 + (void)removeValueForKey:(NSString *)key
 {
 	NSDictionary *query = [self queryForKey:key];
 	SecItemDelete((__bridge CFDictionaryRef)query);
+}
+
++ (void)clearSessionCredentials
+{
+	[self removeValueForKey:@"bridge_token"];
+	[self removeValueForKey:@"instagram_password"];
 }
 
 @end

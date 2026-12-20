@@ -35,6 +35,7 @@
 
 - (void)authenticationExpired:(NSNotification *)notification
 {
+	[KeychainStore clearSessionCredentials];
 	[self showLogin];
 }
 

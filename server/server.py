@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -13,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-from flask import Flask, jsonify, request, send_file
+from flask import Flask, has_request_context, jsonify, request, send_file
 from instagrapi import Client
 from PIL import Image
 from werkzeug.utils import secure_filename
@@ -27,6 +28,8 @@ SESSION_PATH = Path(os.environ.get("SESSION_FILE", Path(__file__).with_name("ses
 VIDEO_CACHE = Path(os.environ.get("VIDEO_CACHE_DIR", tempfile.gettempdir())) / "myios7app-videos"
 STATE_LOCK = threading.RLock()
 VIDEO_SOURCES = {}
+IMAGE_SOURCES = {}
+MEDIA_INDEX = {}
 LOGIN_ATTEMPTS = {}
 CREATORS = (
     "instagram", "natgeo", "nasa", "9gag", "discovery", "justinbieber",
@@ -79,8 +82,66 @@ with STATE_LOCK:
     _write_state(STATE)
 
 
-def _json_error(message, status):
-    return jsonify({"error": message}), status
+def _json_error(message, status, code=None, retryable=None, details=None):
+    if code is None:
+        code = {
+            400: "invalid_request",
+            401: "authentication_required",
+            403: "forbidden_session",
+            404: "not_found",
+            413: "request_too_large",
+            429: "rate_limited",
+        }.get(status, "upstream_error" if status >= 500 else "request_failed")
+    if retryable is None:
+        retryable = status == 429 or status >= 500
+    error = {"code": code, "message": str(message), "retryable": bool(retryable)}
+    if details:
+        error["details"] = details
+    return jsonify({"error": error}), status
+
+
+def _upstream_error(error):
+    name = type(error).__name__.lower()
+    message = str(error).lower()
+    combined = "{} {}".format(name, message)
+    if any(term in combined for term in ("twofactor", "two_factor", "2fa", "challenge", "checkpoint", "verification_required")):
+        return "challenge_required", 428, "Instagram requires additional verification. Complete the challenge in the official app, then retry."
+    if any(term in combined for term in ("throttl", "rate limit", "too many requests", "please wait")):
+        return "rate_limited", 429, "Instagram is rate-limiting requests. Wait before retrying."
+    if any(term in name for term in ("loginrequired", "unauthorized", "sessionexpired")):
+        return "session_expired", 401, "The Instagram session expired. Sign in again."
+    if any(term in name for term in ("forbidden",)) or "403" in message:
+        return "forbidden_session", 403, "Instagram rejected the saved session. Sign in again."
+    if isinstance(error, requests.exceptions.RequestException) or any(term in combined for term in ("sslerror", "connectionerror", "timed out", "timeout")):
+        return "upstream_network_error", 502, "The bridge could not reach Instagram because of a network or TLS error."
+    return "upstream_error", 502, "Instagram could not complete the request. Retry shortly."
+
+
+def _invalidate_session(username):
+    with STATE_LOCK:
+        STATE["users"].pop(username, None)
+        STATE["pagination"].pop(username, None)
+        for digest, saved_username in list(STATE["tokens"].items()):
+            if saved_username == username:
+                del STATE["tokens"][digest]
+        _write_state(STATE)
+    FEED_POOL.pop(username, None)
+    REELS_POOL.pop(username, None)
+    for kind in ("feed", "reels"):
+        SEEN_IDS[kind].pop(username, None)
+        CREATOR_INDEX[kind].pop(username, None)
+    FEED_CURSOR.pop(username, None)
+    FEED_TIMELINE_DONE.pop(username, None)
+    REELS_CURSOR.pop(username, None)
+    REELS_SOURCE_INDEX.pop(username, None)
+
+
+def _upstream_failure(username, error, operation):
+    code, status, message = _upstream_error(error)
+    app.logger.warning("%s failed (%s): %s", operation, code, type(error).__name__)
+    if status in (401, 403):
+        _invalidate_session(username)
+    return _json_error(message, status, code=code, retryable=status in (429, 502))
 
 
 def _login_allowed(address):
@@ -210,22 +271,50 @@ def _make_video_url(media_id, source_url):
     return "{}/api/video/{}?expires={}&signature={}".format(base, media_id, expiry, signature)
 
 
+def _make_image_url(media_id, source_url):
+    if not media_id or not source_url or not VIDEO_ID_PATTERN.match(str(media_id)):
+        return None
+    with STATE_LOCK:
+        IMAGE_SOURCES[str(media_id)] = source_url
+        secret = STATE["video_secret"]
+    expiry = int(time.time()) + VIDEO_URL_TTL
+    message = "{}:{}".format(media_id, expiry).encode("utf-8")
+    signature = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    base = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+    if not base:
+        base = request.url_root.rstrip("/")
+    return "{}/api/image/{}?expires={}&signature={}".format(base, media_id, expiry, signature)
+
+
 def _normalize_media(media):
     media_id = _media_value(media, "pk") or _media_value(media, "id") or ""
     media_type = _media_value(media, "media_type", 1)
     source_url = _video_source(media) if str(media_type) == "2" or _video_source(media) else None
-    result = {
-        "id": str(media_id),
+    image_source = _image_url(media)
+    normalized_id = str(media_id)
+    image_url = _make_image_url(normalized_id, image_source)
+    video_url = _make_video_url(normalized_id, source_url)
+    normalized = {
+        "id": normalized_id,
         "username": _owner(media)["username"],
         "profile_picture_url": _owner(media)["profile_picture_url"],
         "caption": _caption(media),
-        "image_url": _image_url(media),
-        "video_url": _make_video_url(media_id, source_url),
+        "image_url": image_url,
+        "video_url": video_url,
         "media_type": "video" if source_url else "photo",
         "like_count": _media_value(media, "like_count", 0) or 0,
         "has_liked": bool(_media_value(media, "has_liked", False)),
     }
-    return result
+    if normalized_id and has_request_context():
+        account = _authenticated_username()
+        if account:
+            MEDIA_INDEX[normalized_id] = {
+                "account": account,
+                "item": normalized,
+                "image_source": image_source,
+                "video_source": source_url,
+            }
+    return normalized
 
 
 def _raw_items(result):
@@ -318,7 +407,10 @@ def _next_creator_page(client, username, kind):
     creator = CREATORS[index % len(CREATORS)]
     try:
         medias = _creator_medias(client, creator, kind)
-    except Exception:
+    except Exception as error:
+        code, status, _message = _upstream_error(error)
+        if status in (401, 403, 429):
+            raise
         app.logger.info("Could not load %s media for @%s", kind, creator, exc_info=True)
         return []
     return [_normalize_media(media) for media in medias]
@@ -343,8 +435,11 @@ def _next_feed_page(client, username):
             items = _feed_items(payload)
             if items:
                 return items
-        except Exception:
+        except Exception as error:
             app.logger.info("Timeline feed page failed; trying creator media", exc_info=True)
+            _code, status, _message = _upstream_error(error)
+            if status in (401, 403, 429):
+                raise
             FEED_TIMELINE_DONE[username] = True
     return _next_creator_page(client, username, "feed")
 
@@ -371,8 +466,11 @@ def _next_reels_page(client, username):
                 if medias:
                     REELS_CURSOR[username] = _reel_id(medias[-1]) or cursor
                     return [_normalize_media(media) for media in medias]
-            except Exception:
+            except Exception as error:
                 app.logger.info("%s Reel page failed; trying creator media", methods[source_index], exc_info=True)
+                _code, status, _message = _upstream_error(error)
+                if status in (401, 403, 429):
+                    raise
         REELS_SOURCE_INDEX[username] = source_index + 1
         REELS_CURSOR[username] = None
     return _next_creator_page(client, username, "reels")
@@ -548,8 +646,8 @@ def _current_client():
     try:
         return _client_for(username), None
     except Exception as error:
-        app.logger.warning("Could not restore Instagram session: %s", error)
-        return None, _json_error("The saved session is unavailable. Sign in again.", 401)
+        _invalidate_session(username)
+        return None, _json_error("The saved session is unavailable. Sign in again.", 401, code="session_expired")
 
 
 @app.post("/api/login")
@@ -568,9 +666,12 @@ def login():
         client.login(username, password)
         token = secrets.token_urlsafe(32)
         _save_client(username, client, token)
-    except Exception:
-        app.logger.warning("Instagram sign in failed for %s", username)
-        return _json_error("Instagram sign in failed. Check credentials or complete any challenge in the official app.", 401)
+    except Exception as error:
+        code, status, message = _upstream_error(error)
+        if code == "upstream_error":
+            code, status, message = "authentication_failed", 401, "Instagram sign in failed. Check your username and password."
+        app.logger.warning("Instagram sign in failed for %s (%s)", username, code)
+        return _json_error(message, status, code=code, retryable=status in (429, 502))
     return jsonify({"access_token": token, "username": username})
 
 
@@ -600,9 +701,8 @@ def feed():
         items, has_more, next_max_id = _take_pool_page(client, username, "feed")
         _precache_videos(items)
         return jsonify({"items": items, "has_more": has_more, "next_max_id": next_max_id})
-    except Exception:
-        app.logger.exception("Feed request failed")
-        return _json_error("Could not load the feed. Try signing in again.", 502)
+    except Exception as error:
+        return _upstream_failure(username, error, "Feed request")
 
 
 @app.get("/api/stories")
@@ -612,9 +712,8 @@ def stories():
         return error
     try:
         return jsonify({"users": _stories_for(client)})
-    except Exception:
-        app.logger.exception("Stories request failed")
-        return _json_error("Could not load stories.", 502)
+    except Exception as error:
+        return _upstream_failure(_authenticated_username(), error, "Stories request")
 
 
 @app.get("/api/reels")
@@ -627,9 +726,8 @@ def reels():
         items, has_more, next_max_id = _take_pool_page(client, username, "reels")
         _precache_videos(items)
         return jsonify({"items": items, "has_more": has_more, "next_max_id": next_max_id})
-    except Exception:
-        app.logger.exception("Reels request failed")
-        return _json_error("Could not load Reels.", 502)
+    except Exception as error:
+        return _upstream_failure(username, error, "Reels request")
 
 
 @app.post("/api/like")
@@ -650,9 +748,8 @@ def like():
         else:
             client.media_like(media_id)
         return jsonify({"success": True, "id": media_id, "has_liked": not unlike})
-    except Exception:
-        app.logger.exception("Like request failed")
-        return _json_error("Could not like this media.", 502)
+    except Exception as error:
+        return _upstream_failure(_authenticated_username(), error, "Like request")
 
 
 @app.post("/api/upload")
@@ -681,9 +778,8 @@ def upload():
             image.verify()
         uploaded = client.photo_upload(temporary_path, caption)
         return jsonify({"success": True, "item": _normalize_media(uploaded)})
-    except Exception:
-        app.logger.exception("Photo upload failed")
-        return _json_error("Photo upload failed.", 502)
+    except Exception as error:
+        return _upstream_failure(_authenticated_username(), error, "Photo upload")
     finally:
         if temporary_path and os.path.exists(temporary_path):
             os.unlink(temporary_path)
@@ -696,23 +792,48 @@ def _trusted_video_url(url):
     return parsed.scheme == "https" and any(host == suffix or host.endswith("." + suffix) for suffix in trusted)
 
 
+def _verified_proxy_media_id(media_id):
+    try:
+        expiry = int(request.args.get("expires", "0"))
+    except ValueError:
+        return None, _json_error("Invalid media signature.", 403, code="invalid_media_signature")
+    if expiry < int(time.time()) or expiry > int(time.time()) + VIDEO_URL_TTL + 60:
+        return None, _json_error("Media URL expired. Reload the item to refresh its URL.", 403, code="media_url_expired")
+    with STATE_LOCK:
+        secret = STATE["video_secret"]
+    message = "{}:{}".format(media_id, expiry).encode("utf-8")
+    expected = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(request.args.get("signature", ""), expected):
+        return None, _json_error("Invalid media signature.", 403, code="invalid_media_signature")
+    return expiry, None
+
+
+@app.get("/api/media/<media_id>")
+def refresh_media(media_id):
+    if not VIDEO_ID_PATTERN.match(media_id):
+        return _json_error("Invalid media id.", 400)
+    username = _authenticated_username()
+    if not username:
+        return _json_error("Authentication required. Sign in again.", 401)
+    media = MEDIA_INDEX.get(media_id)
+    if not media or media.get("account") != username:
+        return _json_error("This media is no longer available. Reload the feed.", 404, code="media_unavailable")
+    result = dict(media["item"])
+    result["image_url"] = _make_image_url(media_id, media.get("image_source"))
+    result["video_url"] = _make_video_url(media_id, media.get("video_source"))
+    media["item"] = result
+    return jsonify(result)
+
+
 @app.get("/api/video/<media_id>")
 def video(media_id):
     if not VIDEO_ID_PATTERN.match(media_id):
         return _json_error("Invalid media id.", 400)
-    try:
-        expiry = int(request.args.get("expires", "0"))
-    except ValueError:
-        return _json_error("Invalid video signature.", 403)
-    if expiry < int(time.time()) or expiry > int(time.time()) + VIDEO_URL_TTL + 60:
-        return _json_error("Video URL expired.", 403)
+    _expiry, error = _verified_proxy_media_id(media_id)
+    if error:
+        return error
     with STATE_LOCK:
-        secret = STATE["video_secret"]
         source_url = VIDEO_SOURCES.get(media_id)
-    message = "{}:{}".format(media_id, expiry).encode("utf-8")
-    expected = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(request.args.get("signature", ""), expected):
-        return _json_error("Invalid video signature.", 403)
     if not source_url or not _trusted_video_url(source_url):
         return _json_error("Video source is unavailable.", 404)
 
@@ -722,8 +843,62 @@ def video(media_id):
         return _json_error("Video conversion is unavailable: install ffmpeg on the bridge host.", 503)
     except Exception:
         app.logger.exception("Video conversion failed")
-        return _json_error("Could not prepare an iPhone-compatible video.", 502)
+        return _json_error("Could not prepare an iPhone-compatible video.", 502, code="media_processing_failed", retryable=True)
     return send_file(str(cached_path), mimetype="video/mp4", conditional=True, max_age=3600)
+
+
+@app.get("/api/image/<media_id>")
+def image(media_id):
+    if not VIDEO_ID_PATTERN.match(media_id):
+        return _json_error("Invalid media id.", 400)
+    _expiry, error = _verified_proxy_media_id(media_id)
+    if error:
+        return error
+    with STATE_LOCK:
+        source_url = IMAGE_SOURCES.get(media_id)
+    if not source_url or not _trusted_video_url(source_url):
+        return _json_error("Image source is unavailable.", 404, code="media_unavailable")
+    image_path = VIDEO_CACHE / (hashlib.sha256(media_id.encode("utf-8")).hexdigest() + ".image")
+    with _video_cache_lock("image-" + media_id):
+        if not image_path.exists():
+            response = None
+            try:
+                response = requests.get(source_url, stream=True, timeout=(10, 30), allow_redirects=True)
+                if not _trusted_video_url(response.url):
+                    return _json_error("Untrusted image source.", 502, code="untrusted_media_source")
+                response.raise_for_status()
+                content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+                if not content_type.startswith("image/"):
+                    return _json_error("The media source did not return an image.", 502, code="invalid_media_response")
+                total = 0
+                image_data = bytearray()
+                for chunk in response.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > 10 * 1024 * 1024:
+                        return _json_error("The image exceeds the download size limit.", 413, code="media_too_large")
+                    image_data.extend(chunk)
+                with Image.open(io.BytesIO(image_data)) as decoded:
+                    decoded.verify()
+                VIDEO_CACHE.mkdir(parents=True, exist_ok=True)
+                image_path.write_bytes(image_data)
+            except requests.exceptions.RequestException:
+                app.logger.info("Image proxy request failed", exc_info=True)
+                return _json_error("Could not reach the image source.", 502, code="upstream_network_error", retryable=True)
+            except Exception:
+                app.logger.info("Image proxy could not validate the image", exc_info=True)
+                return _json_error("Could not load this image.", 502, code="media_processing_failed", retryable=True)
+            finally:
+                if response is not None:
+                    response.close()
+    content_type = "image/jpeg"
+    try:
+        with Image.open(str(image_path)) as decoded:
+            content_type = Image.MIME.get(decoded.format, content_type)
+    except Exception:
+        pass
+    return send_file(str(image_path), mimetype=content_type, conditional=True, max_age=3600)
 
 
 @app.errorhandler(413)

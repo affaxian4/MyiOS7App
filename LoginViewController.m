@@ -8,6 +8,7 @@
 @property (nonatomic, strong) UITextField *passwordField;
 @property (nonatomic, strong) UIButton *loginButton;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
+@property (nonatomic, strong) UILabel *statusLabel;
 @end
 
 @implementation LoginViewController
@@ -38,6 +39,12 @@
 	self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleGray];
 	self.spinner.center = CGPointMake(self.view.bounds.size.width / 2.0, 372);
 	[self.view addSubview:self.spinner];
+	self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 398, width, 72)];
+	self.statusLabel.font = [UIFont systemFontOfSize:13];
+	self.statusLabel.textColor = [UIColor darkGrayColor];
+	self.statusLabel.textAlignment = NSTextAlignmentCenter;
+	self.statusLabel.numberOfLines = 0;
+	[self.view addSubview:self.statusLabel];
 }
 
 - (UITextField *)fieldAtY:(CGFloat)y placeholder:(NSString *)placeholder secure:(BOOL)secure
@@ -77,30 +84,16 @@
 	}
 	[self.view endEditing:YES];
 	self.loginButton.enabled = NO;
+	self.statusLabel.text = @"Connecting to bridge…";
 	[self.spinner startAnimating];
-	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[server stringByAppendingString:@"/api/login"]]
-														   cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:60.0];
-	request.HTTPMethod = @"POST";
-	[request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-	NSError *jsonError = nil;
-	request.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"username": username, @"password": password} options:0 error:&jsonError];
-	if (request.HTTPBody == nil) {
-		[self finishLoginWithToken:nil error:jsonError server:server username:username password:password];
-		return;
-	}
-	[NSURLConnection sendAsynchronousRequest:request queue:[NSOperationQueue mainQueue]
-						   completionHandler:^(NSURLResponse *response, NSData *data, NSError *error) {
-		NSDictionary *result = nil;
-		if (data != nil) result = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+	[APIClient post:@"/api/login" parameters:@{@"username": username, @"password": password} serverURL:server
+		 completion:^(id result, NSError *error) {
 		NSString *token = [result isKindOfClass:[NSDictionary class]] ? result[@"access_token"] : nil;
-		if (error == nil && [(NSHTTPURLResponse *)response statusCode] >= 200 &&
-			[(NSHTTPURLResponse *)response statusCode] < 300 && [token length] > 0) {
+		if (error == nil && [token length] > 0) {
 			[self finishLoginWithToken:token error:nil server:server username:username password:password];
 		} else {
-			NSString *message = [result isKindOfClass:[NSDictionary class]] ? result[@"error"] : nil;
-			NSError *loginError = error ?: [NSError errorWithDomain:@"MyiOS7Bridge"
-				code:[(NSHTTPURLResponse *)response statusCode]
-				userInfo:@{NSLocalizedDescriptionKey: message ?: @"Sign in failed. Check the bridge URL and credentials."}];
+			NSError *loginError = error ?: [NSError errorWithDomain:APIClientErrorDomain code:APIClientErrorInvalidResponse
+				userInfo:@{NSLocalizedDescriptionKey: @"The bridge did not return a session token. Retry sign-in."}];
 			[self finishLoginWithToken:nil error:loginError server:server username:username password:password];
 		}
 	}];
@@ -111,15 +104,25 @@
 	self.loginButton.enabled = YES;
 	[self.spinner stopAnimating];
 	if (error != nil) {
-		[self showError:error.localizedDescription];
+		NSString *message = [APIClient messageForError:error];
+		self.statusLabel.text = message;
+		[self showError:message];
+		return;
+	}
+	BOOL savedToken = [KeychainStore setString:token forKey:@"bridge_token"];
+	BOOL savedPassword = [KeychainStore setString:password forKey:@"instagram_password"];
+	if (!savedToken || !savedPassword) {
+		[KeychainStore clearSessionCredentials];
+		NSString *message = @"Sign-in succeeded, but credentials could not be saved securely. Check Keychain access and retry.";
+		self.statusLabel.text = message;
+		[self showError:message];
 		return;
 	}
 	NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
 	[defaults setObject:server forKey:@"server_url"];
 	[defaults setObject:username forKey:@"username"];
 	[defaults synchronize];
-	[KeychainStore setString:token forKey:@"bridge_token"];
-	[KeychainStore setString:password forKey:@"instagram_password"];
+	self.statusLabel.text = @"Signed in.";
 	[[NSNotificationCenter defaultCenter] postNotificationName:@"MyiOS7DidLogin" object:nil];
 }
 

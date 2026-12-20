@@ -8,6 +8,7 @@
 @property (nonatomic, strong) UIImageView *imageView;
 @property (nonatomic, strong) UILabel *captionLabel;
 @property (nonatomic, strong) MPMoviePlayerController *player;
+@property (nonatomic, strong) UIButton *retryButton;
 @end
 
 @implementation StoryViewController
@@ -33,6 +34,13 @@
 	self.captionLabel.numberOfLines = 2;
 	self.captionLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
 	[self.view addSubview:self.captionLabel];
+	self.retryButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+	self.retryButton.frame = CGRectMake(20, self.view.bounds.size.height - 118, self.view.bounds.size.width - 40, 42);
+	self.retryButton.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleWidth;
+	[self.retryButton setTitle:@"Retry media" forState:UIControlStateNormal];
+	[self.retryButton addTarget:self action:@selector(retryCurrentMedia) forControlEvents:UIControlEventTouchUpInside];
+	self.retryButton.hidden = YES;
+	[self.view addSubview:self.retryButton];
 	UIButton *close = [UIButton buttonWithType:UIButtonTypeRoundedRect];
 	close.frame = CGRectMake(self.view.bounds.size.width - 72, 22, 62, 36);
 	close.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
@@ -69,6 +77,8 @@
 	self.index = index;
 	NSDictionary *story = self.stories[index];
 	self.captionLabel.text = story[@"caption"] ?: @"";
+	self.retryButton.hidden = YES;
+	[[NSNotificationCenter defaultCenter] removeObserver:self];
 	[self.player stop];
 	[self.player.view removeFromSuperview];
 	self.player = nil;
@@ -80,12 +90,59 @@
 		self.player.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 		self.player.controlStyle = MPMovieControlStyleNone;
 		[self.view insertSubview:self.player.view belowSubview:self.captionLabel];
+		[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(moviePlaybackFinished:)
+			name:MPMoviePlayerPlaybackDidFinishNotification object:self.player];
 		[self.player play];
 	} else {
 		self.imageView.hidden = NO;
-		[APIClient loadImageAtURL:story[@"image_url"] completion:^(UIImage *image) {
-			if (self.index == index) self.imageView.image = image;
-		}];
+		self.imageView.image = nil;
+		self.captionLabel.text = [story[@"image_url"] length] > 0 ? @"Loading story..." : @"Story photo is unavailable.";
+		[self loadStoryImageAtIndex:index];
+	}
+}
+
+- (void)loadStoryImageAtIndex:(NSUInteger)index
+{
+	if (index >= [self.stories count]) return;
+	NSDictionary *story = self.stories[index];
+	[APIClient loadImageAtURL:story[@"image_url"] completionWithError:^(UIImage *image, NSError *error) {
+		if (self.index == index) {
+			self.imageView.image = image;
+			self.captionLabel.text = image ? (story[@"caption"] ?: @"") : [APIClient messageForError:error];
+			self.retryButton.hidden = image != nil;
+		}
+	}];
+}
+
+- (void)retryCurrentMedia
+{
+	NSDictionary *story = self.stories[self.index];
+	NSString *mediaID = story[@"id"];
+	if ([mediaID length] == 0) {
+		self.captionLabel.text = @"This story cannot be refreshed.";
+		return;
+	}
+	self.retryButton.hidden = YES;
+	self.captionLabel.text = @"Refreshing story...";
+	[APIClient get:[NSString stringWithFormat:@"/api/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
+		if (error != nil || ![refreshed isKindOfClass:[NSDictionary class]]) {
+			self.captionLabel.text = [APIClient messageForError(error)];
+			self.retryButton.hidden = NO;
+			return;
+		}
+		NSMutableArray *updated = [self.stories mutableCopy];
+		updated[self.index] = refreshed;
+		self.stories = updated;
+		[self showStoryAtIndex:self.index];
+	}];
+}
+
+- (void)moviePlaybackFinished:(NSNotification *)notification
+{
+	NSNumber *reason = notification.userInfo[MPMoviePlayerPlaybackDidFinishReasonUserInfoKey];
+	if (reason.integerValue == MPMovieFinishReasonPlaybackError) {
+		self.captionLabel.text = @"Story video could not be played.";
+		self.retryButton.hidden = NO;
 	}
 }
 
@@ -101,12 +158,14 @@
 
 - (void)closeViewer
 {
+	[[NSNotificationCenter defaultCenter] removeObserver:self];
 	[self.player stop];
 	[self.navigationController popViewControllerAnimated:YES];
 }
 
 - (void)dealloc
 {
+	[[NSNotificationCenter defaultCenter] removeObserver:self];
 	[self.player stop];
 }
 

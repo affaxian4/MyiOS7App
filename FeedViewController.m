@@ -13,6 +13,11 @@
 @property (nonatomic, assign) BOOL isLoadingFeed;
 @property (nonatomic, assign) BOOL feedHasMore;
 @property (nonatomic, strong) MPMoviePlayerViewController *movieController;
+@property (nonatomic, strong) UIView *emptyStateView;
+@property (nonatomic, strong) UILabel *emptyStateLabel;
+@property (nonatomic, strong) UIButton *emptyRetryButton;
+@property (nonatomic, strong) UIButton *footerRetryButton;
+@property (nonatomic, copy) NSString *movieMediaID;
 @end
 
 @implementation FeedViewController
@@ -36,6 +41,22 @@
 	self.storyScrollView.showsHorizontalScrollIndicator = NO;
 	[header addSubview:self.storyScrollView];
 	self.tableView.tableHeaderView = header;
+	self.emptyStateView = [[UIView alloc] initWithFrame:self.tableView.bounds];
+	self.emptyStateLabel = [[UILabel alloc] initWithFrame:CGRectMake(24, self.view.bounds.size.height / 2.0 - 42, self.view.bounds.size.width - 48, 52)];
+	self.emptyStateLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+	self.emptyStateLabel.numberOfLines = 0;
+	self.emptyStateLabel.textAlignment = NSTextAlignmentCenter;
+	self.emptyStateLabel.textColor = [UIColor grayColor];
+	[self.emptyStateView addSubview:self.emptyStateLabel];
+	self.emptyRetryButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+	self.emptyRetryButton.frame = CGRectMake((self.view.bounds.size.width - 120) / 2.0, self.view.bounds.size.height / 2.0 + 14, 120, 40);
+	self.emptyRetryButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+	[self.emptyRetryButton setTitle:@"Retry" forState:UIControlStateNormal];
+	[self.emptyRetryButton addTarget:self action:@selector(refreshFeed) forControlEvents:UIControlEventTouchUpInside];
+	[self.emptyStateView addSubview:self.emptyRetryButton];
+	self.tableView.backgroundView = self.emptyStateView;
+	self.emptyStateLabel.text = @"Loading feed...";
+	self.emptyRetryButton.hidden = YES;
 	[self refreshFeed];
 	[self refreshStories];
 }
@@ -64,13 +85,34 @@
 			}
 			self.feedItems = combined;
 			self.feedHasMore = [result[@"has_more"] boolValue] && [receivedItems count] > 0;
+			self.emptyStateLabel.text = [self.feedItems count] == 0 ? @"No posts to show." : @"";
+			self.emptyRetryButton.hidden = [self.feedItems count] > 0;
+			self.tableView.tableFooterView = nil;
 			[self.tableView reloadData];
 		} else if (error != nil) {
-			[self showError:error.localizedDescription];
+			NSString *message = [APIClient messageForError:error];
+			if ([self.feedItems count] == 0) {
+				self.emptyStateLabel.text = message;
+				self.emptyRetryButton.hidden = NO;
+			} else {
+				[self showFooterRetry];
+			}
 		}
 		self.isLoadingFeed = NO;
 		[self.refreshControl endRefreshing];
 	}];
+}
+
+- (void)showFooterRetry
+{
+	if (self.footerRetryButton == nil) {
+		self.footerRetryButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+		self.footerRetryButton.frame = CGRectMake(0, 0, self.view.bounds.size.width, 44);
+		self.footerRetryButton.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+		[self.footerRetryButton setTitle:@"Could not load more posts. Tap to retry." forState:UIControlStateNormal];
+		[self.footerRetryButton addTarget:self action:@selector(refreshFeed) forControlEvents:UIControlEventTouchUpInside];
+	}
+	self.tableView.tableFooterView = self.footerRetryButton;
 }
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView
@@ -88,13 +130,31 @@
 		if ([result[@"users"] isKindOfClass:[NSArray class]]) {
 			self.storyUsers = result[@"users"];
 			[self renderStoryTray];
+		} else if (error != nil) {
+			[self renderStoryRetry:[APIClient messageForError:error]];
 		}
 	}];
+}
+
+- (void)renderStoryRetry:(NSString *)message
+{
+	for (UIView *view in self.storyScrollView.subviews) [view removeFromSuperview];
+	UIButton *retry = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+	retry.frame = CGRectMake(8, 18, self.view.bounds.size.width - 16, 48);
+	retry.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+	retry.titleLabel.numberOfLines = 2;
+	[retry setTitle:message ?: @"Stories unavailable. Tap to retry." forState:UIControlStateNormal];
+	[retry addTarget:self action:@selector(refreshStories) forControlEvents:UIControlEventTouchUpInside];
+	[self.storyScrollView addSubview:retry];
 }
 
 - (void)renderStoryTray
 {
 	for (UIView *view in self.storyScrollView.subviews) [view removeFromSuperview];
+	if ([self.storyUsers count] == 0) {
+		[self renderStoryRetry:@"No stories to show. Tap to retry."];
+		return;
+	}
 	CGFloat x = 8.0;
 	for (NSDictionary *user in self.storyUsers) {
 		UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -135,13 +195,11 @@
 - (void)logOut
 {
 	[APIClient post:@"/api/logout" parameters:@{} completion:^(id result, NSError *error) {
-		if (error != nil) {
-			[self showError:error.localizedDescription];
-			return;
-		}
-		[KeychainStore removeValueForKey:@"bridge_token"];
-		[KeychainStore removeValueForKey:@"instagram_password"];
+		[KeychainStore clearSessionCredentials];
 		[[NSNotificationCenter defaultCenter] postNotificationName:@"MyiOS7AuthenticationExpired" object:nil];
+		if (error != nil) {
+			[self showError:[APIClient messageForError:error]];
+		}
 	}];
 }
 
@@ -187,31 +245,88 @@
 		[playButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
 		[playButton addTarget:self action:@selector(playFeedVideo:) forControlEvents:UIControlEventTouchUpInside];
 		[cell.contentView addSubview:playButton];
+		UILabel *imagePlaceholder = [[UILabel alloc] initWithFrame:CGRectMake(0, 40, self.view.bounds.size.width, 250)];
+		imagePlaceholder.tag = 104;
+		imagePlaceholder.numberOfLines = 0;
+		imagePlaceholder.textAlignment = NSTextAlignmentCenter;
+		imagePlaceholder.textColor = [UIColor grayColor];
+		imagePlaceholder.backgroundColor = [UIColor colorWithWhite:0.94 alpha:1];
+		imagePlaceholder.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+		[cell.contentView insertSubview:imagePlaceholder belowSubview:playButton];
+		UIButton *imageRetry = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+		imageRetry.frame = CGRectMake(0, 206, self.view.bounds.size.width, 42);
+		imageRetry.tag = 105;
+		imageRetry.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+		[imageRetry setTitle:@"Retry image" forState:UIControlStateNormal];
+		[imageRetry addTarget:self action:@selector(retryFeedImage:) forControlEvents:UIControlEventTouchUpInside];
+		[cell.contentView addSubview:imageRetry];
 	}
 	NSDictionary *item = self.feedItems[indexPath.row];
 	((UILabel *)[cell.contentView viewWithTag:101]).text = item[@"username"] ?: @"";
 	((UILabel *)[cell.contentView viewWithTag:102]).text = item[@"caption"] ?: @"";
 	UIImageView *photo = (UIImageView *)[cell.contentView viewWithTag:100];
+	UILabel *placeholder = (UILabel *)[cell.contentView viewWithTag:104];
+	UIButton *imageRetry = (UIButton *)[cell.contentView viewWithTag:105];
 	UIButton *playButton = (UIButton *)[cell.contentView viewWithTag:103];
 	playButton.hidden = ![item[@"media_type"] isEqualToString:@"video"] || [item[@"video_url"] length] == 0;
-	playButton.tag = indexPath.row;
 	photo.image = nil;
 	photo.accessibilityIdentifier = item[@"image_url"];
-	[APIClient loadImageAtURL:item[@"image_url"] completion:^(UIImage *image) {
+	placeholder.hidden = NO;
+	placeholder.text = [item[@"image_url"] length] > 0 ? @"Loading image..." : @"Image unavailable";
+	imageRetry.hidden = YES;
+	[APIClient loadImageAtURL:item[@"image_url"] completionWithError:^(UIImage *image, NSError *error) {
 		if ([photo.accessibilityIdentifier isEqualToString:item[@"image_url"]]) {
 			photo.image = image;
+			placeholder.hidden = image != nil;
+			placeholder.text = image != nil ? @"" : @"Image unavailable";
+			imageRetry.hidden = image != nil;
 		}
 	}];
 	cell.selectionStyle = UITableViewCellSelectionStyleNone;
 	return cell;
 }
 
+- (void)retryFeedImage:(UIButton *)button
+{
+	UITableViewCell *ownerCell = (UITableViewCell *)button.superview.superview;
+	NSIndexPath *indexPath = [self.tableView indexPathForCell:ownerCell];
+	if (indexPath == nil || indexPath.row >= [self.feedItems count]) return;
+	UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
+	if (cell != nil) {
+		NSDictionary *item = self.feedItems[indexPath.row];
+		NSString *mediaID = item[@"id"];
+		UIImageView *photo = (UIImageView *)[cell.contentView viewWithTag:100];
+		UILabel *placeholder = (UILabel *)[cell.contentView viewWithTag:104];
+		UIButton *retry = (UIButton *)[cell.contentView viewWithTag:105];
+		photo.accessibilityIdentifier = mediaID;
+		placeholder.hidden = NO;
+		placeholder.text = @"Loading image...";
+		retry.hidden = YES;
+		[APIClient get:[NSString stringWithFormat:@"/api/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
+			if (error == nil && [refreshed isKindOfClass:[NSDictionary class]] &&
+				[photo.accessibilityIdentifier isEqualToString:mediaID]) {
+				NSMutableArray *updated = [self.feedItems mutableCopy];
+				updated[indexPath.row] = refreshed;
+				self.feedItems = updated;
+				[self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+			} else {
+				placeholder.hidden = NO;
+				placeholder.text = [APIClient messageForError:error];
+				retry.hidden = NO;
+			}
+		}];
+	}
+}
+
 - (void)playFeedVideo:(UIButton *)button
 {
-	if (button.tag >= [self.feedItems count]) return;
-	NSDictionary *item = self.feedItems[button.tag];
+	UITableViewCell *ownerCell = (UITableViewCell *)button.superview.superview;
+	NSIndexPath *indexPath = [self.tableView indexPathForCell:ownerCell];
+	if (indexPath == nil || indexPath.row >= [self.feedItems count]) return;
+	NSDictionary *item = self.feedItems[indexPath.row];
 	NSString *videoURL = item[@"video_url"];
 	if ([videoURL length] == 0) return;
+	self.movieMediaID = item[@"id"];
 	self.movieController = [[MPMoviePlayerViewController alloc] initWithContentURL:[NSURL URLWithString:videoURL]];
 	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(moviePlaybackFinished:)
 		name:MPMoviePlayerPlaybackDidFinishNotification object:self.movieController.moviePlayer];
@@ -224,6 +339,33 @@
 		name:MPMoviePlayerPlaybackDidFinishNotification object:notification.object];
 	[self dismissMoviePlayerViewControllerAnimated];
 	self.movieController = nil;
+	NSNumber *reason = notification.userInfo[MPMoviePlayerPlaybackDidFinishReasonUserInfoKey];
+	if (reason.integerValue == MPMovieFinishReasonPlaybackError && [self.movieMediaID length] > 0) {
+		NSString *mediaID = self.movieMediaID;
+		[APIClient get:[NSString stringWithFormat:@"/api/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
+			if (error == nil && [refreshed isKindOfClass:[NSDictionary class]]) {
+				[self replaceFeedItem:refreshed mediaID:mediaID];
+			} else {
+				[self showError:[APIClient messageForError:error]];
+			}
+		}];
+	}
+}
+
+- (void)replaceFeedItem:(NSDictionary *)item mediaID:(NSString *)mediaID
+{
+	NSMutableArray *updated = [self.feedItems mutableCopy];
+	for (NSUInteger index = 0; index < [updated count]; index++) {
+		if ([updated[index][@"id"] isEqualToString:mediaID]) {
+			updated[index] = item;
+			self.feedItems = updated;
+			NSIndexPath *indexPath = [NSIndexPath indexPathForRow:index inSection:0];
+			if ([self.tableView cellForRowAtIndexPath:indexPath] != nil) {
+				[self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+			}
+			return;
+		}
+	}
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath

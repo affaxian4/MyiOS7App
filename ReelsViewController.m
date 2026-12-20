@@ -14,6 +14,8 @@
 @property (nonatomic, assign) BOOL reelsHaveMore;
 @property (nonatomic, assign) BOOL advanceAfterLoad;
 @property (nonatomic, assign) BOOL isUpdatingLike;
+@property (nonatomic, strong) UIButton *retryButton;
+@property (nonatomic, assign) BOOL retryingPagination;
 @end
 
 @implementation ReelsViewController
@@ -43,6 +45,13 @@
 	[self.likeButton setTitle:@"Like" forState:UIControlStateNormal];
 	[self.likeButton addTarget:self action:@selector(likeCurrent) forControlEvents:UIControlEventTouchUpInside];
 	[self.view addSubview:self.likeButton];
+	self.retryButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+	self.retryButton.frame = CGRectMake(20, self.view.bounds.size.height / 2.0 + 34, self.view.bounds.size.width - 40, 42);
+	self.retryButton.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+	[self.retryButton setTitle:@"Retry media" forState:UIControlStateNormal];
+	[self.retryButton addTarget:self action:@selector(retryCurrentMedia) forControlEvents:UIControlEventTouchUpInside];
+	self.retryButton.hidden = YES;
+	[self.view addSubview:self.retryButton];
 	self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge];
 	self.spinner.center = CGPointMake(self.view.bounds.size.width / 2.0, self.view.bounds.size.height / 2.0);
 	self.spinner.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
@@ -68,6 +77,8 @@
 {
 	[super viewWillDisappear:animated];
 	[self.navigationController setNavigationBarHidden:NO animated:animated];
+	[[NSNotificationCenter defaultCenter] removeObserver:self
+		name:MPMoviePlayerPlaybackDidFinishNotification object:self.player];
 	[self.player stop];
 }
 
@@ -109,13 +120,17 @@
 			}
 		} else if (error != nil) {
 			self.advanceAfterLoad = NO;
-			[self showError:error.localizedDescription];
+			self.retryingPagination = YES;
+			self.captionLabel.text = [APIClient messageForError:error];
+			self.retryButton.hidden = NO;
 		}
 	}];
 }
 
 - (void)showReel
 {
+	[[NSNotificationCenter defaultCenter] removeObserver:self
+		name:MPMoviePlayerPlaybackDidFinishNotification object:self.player];
 	[self.player stop];
 	[self.player.view removeFromSuperview];
 	self.player = nil;
@@ -124,6 +139,7 @@
 		return;
 	}
 	NSDictionary *item = self.items[self.index];
+	self.retryButton.hidden = YES;
 	BOOL liked = [item[@"has_liked"] boolValue];
 	[self.likeButton setTitle:liked ? @"♥ Liked" : @"♥ Like" forState:UIControlStateNormal];
 	self.likeCountLabel.text = [NSString stringWithFormat:@"%@", item[@"like_count"] ?: @0];
@@ -131,6 +147,7 @@
 	self.captionLabel.text = item[@"caption"] ?: @"";
 	if ([url length] == 0) {
 		self.captionLabel.text = @"This Reel has no playable video.";
+		self.retryButton.hidden = NO;
 		return;
 	}
 	self.player = [[MPMoviePlayerController alloc] initWithContentURL:[NSURL URLWithString:url]];
@@ -138,9 +155,55 @@
 	self.player.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 	self.player.controlStyle = MPMovieControlStyleNone;
 	[self.view insertSubview:self.player.view belowSubview:self.captionLabel];
+	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(moviePlaybackFinished:)
+		name:MPMoviePlayerPlaybackDidFinishNotification object:self.player];
 	[self.player play];
 	if (self.index + 2 >= [self.items count] && self.reelsHaveMore && !self.isLoadingReels) {
 		[self loadReels];
+	}
+}
+
+- (void)retryCurrentMedia
+{
+	if (self.retryingPagination) {
+		self.retryingPagination = NO;
+		self.reelsHaveMore = YES;
+		[self loadReels];
+		return;
+	}
+	if (self.index >= [self.items count]) {
+		self.reelsHaveMore = YES;
+		[self loadReels];
+		return;
+	}
+	NSDictionary *item = self.items[self.index];
+	NSString *mediaID = item[@"id"];
+	if ([mediaID length] == 0) {
+		[self showError:@"This Reel has no media identifier to refresh."];
+		return;
+	}
+	self.retryButton.enabled = NO;
+	[APIClient get:[NSString stringWithFormat:@"/api/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
+		self.retryButton.enabled = YES;
+		if (error != nil || ![refreshed isKindOfClass:[NSDictionary class]]) {
+			self.captionLabel.text = [APIClient messageForError:error];
+			self.retryButton.hidden = NO;
+			return;
+		}
+		NSMutableArray *updated = [self.items mutableCopy];
+		updated[self.index] = refreshed;
+		self.items = updated;
+		[self showReel];
+	}];
+}
+
+- (void)moviePlaybackFinished:(NSNotification *)notification
+{
+	NSNumber *reason = notification.userInfo[MPMoviePlayerPlaybackDidFinishReasonUserInfoKey];
+	if (reason.integerValue == MPMovieFinishReasonPlaybackError) {
+		self.retryingPagination = NO;
+		self.captionLabel.text = @"Reel playback failed. Tap retry to refresh its media URL.";
+		self.retryButton.hidden = NO;
 	}
 }
 
@@ -195,7 +258,7 @@
 				[self.likeButton setTitle:wasLiked ? @"♥ Liked" : @"♥ Like" forState:UIControlStateNormal];
 				self.likeCountLabel.text = [NSString stringWithFormat:@"%ld", (long)oldCount];
 			}
-			[self showError:error.localizedDescription];
+			[self showError:[APIClient messageForError:error]];
 		}
 	}];
 }
@@ -208,6 +271,7 @@
 
 - (void)dealloc
 {
+	[[NSNotificationCenter defaultCenter] removeObserver:self];
 	[self.player stop];
 }
 
