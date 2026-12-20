@@ -1,7 +1,7 @@
 #import "APIClient.h"
 #import "KeychainStore.h"
 
-NSString * const APIClientErrorDomain = @"com.affaxian4.myios7app.api";
+NSString * const APIClientErrorDomain = @"com.affaxian4.nyxogram.api";
 NSString * const APIClientErrorHTTPStatusKey = @"httpStatus";
 NSString * const APIClientErrorServerCodeKey = @"serverCode";
 NSString * const APIClientErrorRetryableKey = @"retryable";
@@ -31,9 +31,7 @@ static NSDictionary *mockResponses;
 	if ([base length] == 0) {
 		base = [[NSUserDefaults standardUserDefaults] stringForKey:@"server_url"];
 	}
-	if ([base length] == 0) {
-		base = @"http://192.168.1.100:5000";
-	}
+	if ([base length] == 0) return nil;
 	while ([base hasSuffix:@"/"]) {
 		base = [base substringToIndex:[base length] - 1];
 	}
@@ -51,7 +49,7 @@ static NSDictionary *mockResponses;
 													   timeoutInterval:45.0];
 	[request setHTTPMethod:method];
 	[request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-	NSString *token = [KeychainStore stringForKey:@"bridge_token"];
+	NSString *token = [KeychainStore stringForKey:@"meta_access_token"];
 	if ([token length] > 0) {
 		[request setValue:[@"Bearer " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
 	}
@@ -71,8 +69,18 @@ static NSDictionary *mockResponses;
 
 + (NSError *)networkError:(NSError *)error
 {
-	NSString *message = @"Network or TLS connection failed. Check your connection and bridge URL, then retry.";
-	return [self errorWithCode:APIClientErrorNetwork message:message status:0 serverCode:@"network_error" retryable:YES underlyingError:error];
+	BOOL tlsFailure = [error.domain isEqualToString:NSURLErrorDomain] &&
+		(error.code == NSURLErrorSecureConnectionFailed ||
+		 error.code == NSURLErrorServerCertificateUntrusted ||
+		 error.code == NSURLErrorServerCertificateHasBadDate ||
+		 error.code == NSURLErrorServerCertificateHasUnknownRoot ||
+		 error.code == NSURLErrorServerCertificateNotYetValid ||
+		 error.code == NSURLErrorClientCertificateRejected ||
+		 error.code == NSURLErrorClientCertificateRequired);
+	NSString *message = tlsFailure
+		? @"The relay TLS certificate or protocol could not be verified. Check the relay certificate and legacy-device TLS configuration."
+		: @"Network connection failed. Check your connection and relay URL, then retry.";
+	return [self errorWithCode:APIClientErrorNetwork message:message status:0 serverCode:(tlsFailure ? @"tls_error" : @"network_error") retryable:YES underlyingError:error];
 }
 
 + (NSError *)statusErrorForResponse:(NSHTTPURLResponse *)http result:(id)result
@@ -92,12 +100,17 @@ static NSDictionary *mockResponses;
 		code = APIClientErrorAuthenticationChallenge;
 	} else if ([serverCode isEqualToString:@"authentication_failed"]) {
 		code = APIClientErrorUnknown;
-	} else if (status == 401 || status == 403 || [serverCode isEqualToString:@"authentication_required"] ||
+	} else if (status == 401 || [serverCode isEqualToString:@"authentication_required"] ||
 		[serverCode isEqualToString:@"session_expired"] || [serverCode isEqualToString:@"forbidden_session"]) {
 		code = APIClientErrorAuthenticationRequired;
+	} else if (status == 403 || [serverCode isEqualToString:@"permission_denied"]) {
+		message = [message length] ? message : @"This account or access token does not have permission for this operation.";
 	} else if (status == 429 || [serverCode isEqualToString:@"rate_limited"]) {
 		code = APIClientErrorRateLimited;
 		retryable = YES;
+	} else if ([serverCode isEqualToString:@"unsupported_feature"]) {
+		message = [message length] ? message : @"This feature is not available in Meta's documented API.";
+		code = APIClientErrorServer;
 	} else if (status >= 500) {
 		code = APIClientErrorServer;
 		retryable = YES;
@@ -115,11 +128,11 @@ static NSDictionary *mockResponses;
 	if (![error.domain isEqualToString:APIClientErrorDomain]) return error.localizedDescription ?: @"The request failed.";
 	switch ((APIClientErrorCode)error.code) {
 		case APIClientErrorAuthenticationRequired:
-			return @"Your bridge session expired. Sign in again.";
+			return @"Your official access token expired. Sign in again.";
 		case APIClientErrorAuthenticationChallenge:
 			return @"Instagram requires extra verification (such as a 2FA code or checkpoint). Complete verification in the official app, then retry sign-in.";
 		case APIClientErrorRateLimited:
-			return @"Instagram or the bridge is rate-limiting requests. Wait a little, then retry.";
+			return @"Meta or the relay is rate-limiting requests. Wait a little, then retry.";
 		case APIClientErrorNetwork:
 			return error.localizedDescription;
 		case APIClientErrorMediaUnavailable:
@@ -178,12 +191,13 @@ static NSDictionary *mockResponses;
 	NSDictionary *errorObject = [result isKindOfClass:[NSDictionary class]] && [result[@"error"] isKindOfClass:[NSDictionary class]]
 		? result[@"error"] : nil;
 	NSString *serverCode = errorObject[@"code"];
+	BOOL authenticationRequest = [http.URL.path isEqualToString:@"/api/v1/auth"];
 	BOOL expiredSession = [serverCode isEqualToString:@"authentication_required"] ||
 		[serverCode isEqualToString:@"session_expired"] || [serverCode isEqualToString:@"forbidden_session"] ||
-		((http.statusCode == 401 || http.statusCode == 403) && ![http.URL.path isEqualToString:@"/api/login"]);
-	if (expiredSession) {
+		(http.statusCode == 401 && !authenticationRequest);
+	if (expiredSession && !authenticationRequest) {
 		[KeychainStore clearSessionCredentials];
-		[[NSNotificationCenter defaultCenter] postNotificationName:@"MyiOS7AuthenticationExpired" object:nil];
+		[[NSNotificationCenter defaultCenter] postNotificationName:@"NyxogramAuthenticationExpired" object:nil];
 	}
 	if (http.statusCode < 200 || http.statusCode >= 300) {
 		if (completion) completion(nil, [self statusErrorForResponse:http result:result]);
@@ -193,6 +207,16 @@ static NSDictionary *mockResponses;
 		NSError *error = [self errorWithCode:APIClientErrorInvalidResponse message:@"The bridge returned invalid JSON." status:http.statusCode serverCode:@"invalid_response" retryable:YES underlyingError:parseError];
 		if (completion) completion(nil, error);
 		return;
+	}
+	NSString *rotatedToken = [result isKindOfClass:[NSDictionary class]] ? result[@"access_token"] : nil;
+	if ([rotatedToken isKindOfClass:[NSString class]] && [rotatedToken length] > 0) {
+		if (![KeychainStore setString:rotatedToken forKey:@"meta_access_token"]) {
+			NSError *storeError = [self errorWithCode:APIClientErrorServer
+				message:@"The refreshed access token could not be saved securely in Keychain."
+				status:http.statusCode serverCode:@"keychain_write_failed" retryable:NO underlyingError:nil];
+			if (completion) completion(nil, storeError);
+			return;
+		}
 	}
 	if (completion) completion(result, nil);
 }
@@ -229,8 +253,11 @@ static NSDictionary *mockResponses;
 		if (completion) completion(nil, error);
 		return;
 	}
-	NSString *boundary = [NSString stringWithFormat:@"Boundary-%@", [[NSUUID UUID] UUIDString]];
-	NSMutableURLRequest *request = [self requestForPath:@"/api/upload" method:@"POST" serverURL:nil];
+	CFUUIDRef UUID = CFUUIDCreate(NULL);
+	NSString *UUIDString = CFBridgingRelease(CFUUIDCreateString(NULL, UUID));
+	CFRelease(UUID);
+	NSString *boundary = [NSString stringWithFormat:@"Boundary-%@", UUIDString];
+	NSMutableURLRequest *request = [self requestForPath:@"/api/v1/upload" method:@"POST" serverURL:nil];
 	[request setValue:[NSString stringWithFormat:@"multipart/form-data; boundary=%@", boundary] forHTTPHeaderField:@"Content-Type"];
 	NSMutableData *body = [NSMutableData data];
 	[body appendData:[[NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n%@\r\n",

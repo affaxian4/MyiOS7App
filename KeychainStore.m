@@ -7,7 +7,7 @@
 {
 	return [@{
 		(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-		(__bridge id)kSecAttrService: @"com.affaxian4.myios7app",
+		(__bridge id)kSecAttrService: @"com.affaxian4.nyxogram",
 		(__bridge id)kSecAttrAccount: key
 	} mutableCopy];
 }
@@ -34,7 +34,10 @@
 	}
 	NSMutableDictionary *query = [self queryForKey:key];
 	NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
-	NSDictionary *attributes = @{(__bridge id)kSecValueData: data};
+	NSDictionary *attributes = @{
+		(__bridge id)kSecValueData: data,
+		(__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlock
+	};
 	OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)attributes);
 	if (status == errSecItemNotFound) {
 		query[(__bridge id)kSecValueData] = data;
@@ -51,8 +54,13 @@
 
 + (void)clearSessionCredentials
 {
-	[self removeValueForKey:@"bridge_token"];
-	[self removeValueForKey:@"instagram_password"];
+	NSArray *keys = @[@"bridge_token", @"meta_access_token", @"account_username", @"instagram_password"];
+	for (NSString *key in keys) {
+		[self removeValueForKey:key];
+		NSMutableDictionary *legacyQuery = [self queryForKey:key];
+		legacyQuery[(__bridge id)kSecAttrService] = @"com.affaxian4.myios7app";
+		SecItemDelete((__bridge CFDictionaryRef)legacyQuery);
+	}
 }
 
 @end

@@ -88,7 +88,7 @@
 	self.isLoadingReels = YES;
 	NSUInteger previousCount = [self.items count];
 	[self.spinner startAnimating];
-	[APIClient get:@"/api/reels" completion:^(id result, NSError *error) {
+	[APIClient get:@"/api/v1/reels" completion:^(id result, NSError *error) {
 		self.isLoadingReels = NO;
 		[self.spinner stopAnimating];
 		if ([result[@"items"] isKindOfClass:[NSArray class]]) {
@@ -183,7 +183,7 @@
 		return;
 	}
 	self.retryButton.enabled = NO;
-	[APIClient get:[NSString stringWithFormat:@"/api/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
+	[APIClient get:[NSString stringWithFormat:@"/api/v1/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
 		self.retryButton.enabled = YES;
 		if (error != nil || ![refreshed isKindOfClass:[NSDictionary class]]) {
 			self.captionLabel.text = [APIClient messageForError:error];
@@ -244,7 +244,7 @@
 	self.likeButton.enabled = NO;
 	[self.likeButton setTitle:wasLiked ? @"♥ Like" : @"♥ Liked" forState:UIControlStateNormal];
 	self.likeCountLabel.text = [NSString stringWithFormat:@"%@", item[@"like_count"]];
-	[APIClient post:@"/api/like" parameters:@{@"media_id": mediaID ?: @"", @"unlike": @(wasLiked)} completion:^(id result, NSError *error) {
+	[APIClient post:@"/api/v1/like" parameters:@{@"media_id": mediaID ?: @"", @"unlike": @(wasLiked)} completion:^(id result, NSError *error) {
 		self.isUpdatingLike = NO;
 		self.likeButton.enabled = YES;
 		if (error != nil) {

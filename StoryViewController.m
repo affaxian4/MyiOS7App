@@ -124,7 +124,7 @@
 	}
 	self.retryButton.hidden = YES;
 	self.captionLabel.text = @"Refreshing story...";
-	[APIClient get:[NSString stringWithFormat:@"/api/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
+	[APIClient get:[NSString stringWithFormat:@"/api/v1/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
 		if (error != nil || ![refreshed isKindOfClass:[NSDictionary class]]) {
 			self.captionLabel.text = [APIClient messageForError:error];
 			self.retryButton.hidden = NO;

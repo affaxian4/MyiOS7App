@@ -1,55 +1,79 @@
-# MyiOS7App
+# Nyxogram 1.0.0
 
-A legacy iOS client and Python bridge with a small, normalized JSON contract. The iOS app talks only to the bridge; the bridge uses `instagrapi` to communicate with Instagram. This reduces coupling in the app, but it cannot guarantee that Instagram's private endpoints, login checks, or account policies will remain compatible.
+Nyxogram is an unofficial legacy Objective-C client with a developer-hosted relay. The iOS app sends versioned JSON requests only to the configured relay; it does not collect Instagram passwords or implement Instagram's private endpoints. Direct Messages are intentionally not included.
 
-## Bridge server
+## Supported API boundary
 
-Run it locally from the `server` directory:
+The relay uses Instagram's documented Graph API with a professional (Creator or Business) account and an official access token. It supports token verification, profile lookup, comment reads/posts for media the account may manage, and photo publishing. A general home feed, Stories tray, Reels discovery, and general like/unlike actions are not exposed by the documented API. Nyxogram keeps Feed, Stories, and Reels screens fixture-driven for local UI testing; live unsupported actions return a structured `unsupported_feature` error rather than scraping private endpoints.
 
-```sh
-python -m venv .venv
-. .venv/bin/activate
-pip install -r requirements.txt
-python server.py
-```
+The iOS client never receives or stores the account password. Obtain an access token through Meta's official OAuth/developer flow, paste it into Nyxogram, and the app stores it in Keychain with `kSecAttrAccessibleAfterFirstUnlock`. A confirmed expired-token response clears the saved token; transport/TLS errors and permission/scope failures do not.
 
-The bridge listens on port 5000 by default. On Windows, activate the virtual environment with `.venv\Scripts\activate` and run the same `pip` and `python` commands. Deploy from the `server` directory on a compatible Python host; its `Procfile` runs `gunicorn server:app`. Set `PORT` as supplied by the host. For hosted deployment, set `PUBLIC_BASE_URL` to the externally reachable HTTPS origin and install the `ffmpeg` executable on the host. Story and Reel video links are signed, short-lived bridge URLs; the bridge downloads and transcodes the source to H.264 Baseline, yuv420p MP4 for legacy hardware. Video playback returns an explicit error if ffmpeg is unavailable.
+## Relay configuration
 
-`server/session.json` contains authenticated Instagram session material and bridge-token hashes. It is created with restrictive file permissions and is excluded from Git. Keep it on persistent private storage if sessions must survive redeployments; do not commit, publish, or share it. The bridge has no administrative controls or tenant quotas: deploy a private instance for accounts you control, use HTTPS for cloud access, and do not expose credentials over public HTTP. The app stores the Instagram password and bridge token in iOS Keychain; only the server URL and username are kept in preferences. Local HTTP is supported for trusted LAN development.
-
-The API is:
-
-| Method and path | Purpose |
-| --- | --- |
-| `POST /api/login` | Accept `username` and `password`, return a bearer token |
-| `GET /api/feed` | Return the next normalized feed page as `items`, with `has_more` and `next_max_id` |
-| `GET /api/stories` | Return normalized story `users` and their `items` |
-| `GET /api/reels` | Return the next normalized Reel page as `items`, with `has_more` and `next_max_id` |
-| `POST /api/like` | Accept a `media_id` and optional boolean `unlike` to like or unlike it |
-| `POST /api/upload` | Accept multipart `photo` and `caption` |
-| `POST /api/logout` | Revoke the current bearer token |
-
-Authenticated API calls use `Authorization: Bearer <access_token>`. Instagram may require interactive verification, and `instagrapi` method availability can change; server errors are returned as JSON rather than being hidden by the app.
-
-Bridge failures use a stable error object: `error.code`, `error.message`, and `error.retryable`. Common codes include `challenge_required`, `authentication_required`, `session_expired`, `rate_limited`, `upstream_network_error`, and `upstream_error`. `GET /api/media/<id>` refreshes signed image/video URLs for a previously returned item. Normalized images and videos are proxied under signed `/api/image/<id>` and `/api/video/<id>` URLs.
-
-## Local verification and fixtures
-
-Run the backend fixture check from the repository root after installing the server requirements:
+Install and run from the repository root:
 
 ```sh
-python -m venv .venv
+python3 -m venv .venv
 . .venv/bin/activate
 pip install -r server/requirements.txt
-python server/mock_fixture_check.py
+NYXOGRAM_MOCK_MODE=1 python server/server.py
 ```
 
-The check uses `tests/fixtures/feed.json` with a fake `instagrapi` client and a temporary session/cache directory; it exercises normalization, pagination metadata, signed media proxy/refresh, challenge responses, and expired-session invalidation without contacting Instagram. `APIClient` also accepts in-memory JSON fixtures via `+[APIClient setMockResponses:]`: keys are API paths such as `/api/feed`; values are JSON response objects, or `{ "_status": 429, "_body": { "error": { "code": "rate_limited", "message": "Retry later", "retryable": true } } }` for error cases. Pass `nil` to restore live networking.
+In Windows PowerShell, activate with `.venv\Scripts\Activate.ps1` and set mock mode with `$env:NYXOGRAM_MOCK_MODE="1"`. For production, deploy the `server/` directory; its `Procfile` uses `gunicorn server:app`. Configure:
 
-Check source formatting/configuration with `git diff --check`, `python -m py_compile server/server.py server/mock_fixture_check.py`, and `ruby -e 'require "yaml"; YAML.load_file(".github/workflows/build.yml")'`. Build locally with Theos and the iPhoneOS 7.1 SDK installed using `make clean all`; the same armv7 compile and IPA packaging is exercised by `.github/workflows/build.yml`.
+| Variable | Purpose |
+| --- | --- |
+| `PORT` | Port assigned by the hosting provider |
+| `META_GRAPH_API_VERSION` | Versioned Graph API path, default `v22.0`; set to a version currently enabled for your Meta app |
+| `PUBLIC_BASE_URL` | Public HTTPS origin required for Instagram to fetch an uploaded image during publishing |
+| `UPLOAD_DIR` | Temporary staging directory for photo publishing |
+| `NYXOGRAM_MOCK_MODE` | Set to `1` only for local fixture tests; never enable on a public production relay |
 
-## Legacy iOS build
+The relay accepts the official Meta token as a bearer token, validates it at `/api/v1/auth`, and forwards only documented Graph API calls. Do not log request authorization headers. Restrict relay access and use HTTPS. The image-upload staging route uses an unpredictable one-time identifier and removes the staged file after publishing.
 
-The root Theos project targets armv7 with an iOS 6.0 deployment target and uses manual UIKit layouts, `NSURLConnection`, and `MPMoviePlayerController`. Configure the server URL on the login screen, for example `http://192.168.1.100:5000` on a trusted LAN or your bridge's HTTPS URL. Install TLSFix and the needed root certificate on a device before using a cloud HTTPS bridge.
+Versioned routes include `POST /api/v1/auth`, `POST /api/v1/auth/refresh`, `POST /api/v1/auth/logout`, `GET /api/v1/profile`, `GET /api/v1/comments/<media_id>`, `POST /api/v1/comments/<media_id>`, and `POST /api/v1/upload`. Fixture routes are `GET /api/v1/feed`, `/api/v1/story`, and `/api/v1/reels`; live requests to unsupported timelines return `501 unsupported_feature`. General likes are not supported by the documented API and likewise return `unsupported_feature`. Errors use `{"error":{"code":"...","message":"...","retryable":true|false}}`.
 
-GitHub Actions installs Theos and the iPhoneOS 7.1 SDK on Ubuntu, builds the app, and publishes `Instamiko 2.ipa` as the `Instamiko 2` workflow artifact. The output is unsigned and must be signed with a suitable certificate/profile before normal device installation.
+## TLS for older clients
+
+`NSURLConnection` uses the operating system's normal CFNetwork TLS negotiation; Nyxogram does not pin a TLS version or cipher. Configure the reverse proxy independently. Prefer TLS 1.2/1.3 and a current certificate chain:
+
+```nginx
+ssl_protocols TLSv1.2 TLSv1.3;
+ssl_prefer_server_ciphers on;
+ssl_ciphers HIGH:!aNULL:!MD5;
+```
+
+Do not enable TLS 1.1 on the public listener. If a legacy-device development test genuinely requires it, use a separate listener bound to a private interface, allow-list the test device, and enable TLS 1.1 only in that isolated configuration; disable it again after testing. TLS 1.1 is deprecated and must not be a production fallback.
+
+Verify the normal public handshake and chain (replace the hostname and CA bundle):
+
+```sh
+openssl s_client -connect relay.example.com:443 -servername relay.example.com -tls1_2 -verify_return_error -CAfile /path/to/ca-bundle.crt </dev/null
+```
+
+For an explicitly isolated legacy test listener only:
+
+```sh
+openssl s_client -connect 192.168.1.100:8443 -servername relay.example.com -tls1_1 -verify_return_error -CAfile /path/to/ca-bundle.crt </dev/null
+```
+
+APIClient maps certificate/protocol failures to `tls_error`, transient connectivity to `network_error`, expired tokens to `session_expired`, and permission/scope errors separately.
+
+## Fixture and build verification
+
+From the repository root:
+
+```sh
+python3 -m py_compile server/server.py server/mock_fixture_check.py
+python3 server/mock_fixture_check.py
+ruby -e 'require "yaml"; YAML.load_file(".github/workflows/build.yml")'
+git diff --check
+```
+
+The fixture check uses Flask's test client and never contacts Meta. Build the armv7 app locally with Theos and the iPhoneOS SDK installed:
+
+```sh
+make clean all
+```
+
+GitHub Actions runs the Theos build and publishes the unsigned `Nyxogram.ipa` artifact. Install/sign it with a suitable certificate and provisioning profile before normal device installation. The deployment target remains iOS 6.0: the existing app uses Objective-C collection subscripting and other iOS 6-era APIs. The app uses manual frames, UIKit, `NSURLConnection`, and `MPMoviePlayerController`, with pull-to-refresh guarded at runtime. Supporting iOS 5 would require a separate compatibility pass replacing those runtime APIs.

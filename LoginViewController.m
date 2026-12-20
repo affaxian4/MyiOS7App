@@ -4,8 +4,7 @@
 
 @interface LoginViewController ()
 @property (nonatomic, strong) UITextField *serverField;
-@property (nonatomic, strong) UITextField *usernameField;
-@property (nonatomic, strong) UITextField *passwordField;
+@property (nonatomic, strong) UITextField *tokenField;
 @property (nonatomic, strong) UIButton *loginButton;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 @property (nonatomic, strong) UILabel *statusLabel;
@@ -20,26 +19,31 @@
 	self.title = @"Sign In";
 	CGFloat width = self.view.bounds.size.width - 40.0;
 	UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(20, 72, width, 34)];
-	title.text = @"Instagram Bridge";
+	title.text = @"Nyxogram";
 	title.textAlignment = NSTextAlignmentCenter;
 	title.font = [UIFont boldSystemFontOfSize:24];
 	[self.view addSubview:title];
 
-	self.serverField = [self fieldAtY:128 placeholder:@"Server URL (http://192.168.1.100:5000)" secure:NO];
-	self.serverField.text = [[NSUserDefaults standardUserDefaults] stringForKey:@"server_url"] ?: @"http://192.168.1.100:5000";
-	self.usernameField = [self fieldAtY:184 placeholder:@"Instagram username" secure:NO];
-	self.usernameField.text = [[NSUserDefaults standardUserDefaults] stringForKey:@"username"];
-	self.passwordField = [self fieldAtY:240 placeholder:@"Instagram password" secure:YES];
-	self.passwordField.text = [KeychainStore stringForKey:@"instagram_password"];
+	UILabel *instructions = [[UILabel alloc] initWithFrame:CGRectMake(24, 112, width - 8, 58)];
+	instructions.text = @"Use an official Instagram professional-account access token. Nyxogram never asks for your Instagram password.";
+	instructions.font = [UIFont systemFontOfSize:13];
+	instructions.textColor = [UIColor darkGrayColor];
+	instructions.numberOfLines = 0;
+	instructions.textAlignment = NSTextAlignmentCenter;
+	[self.view addSubview:instructions];
+
+	self.serverField = [self fieldAtY:180 placeholder:@"Relay URL (https://your-relay.example)" secure:NO];
+	self.serverField.text = [[NSUserDefaults standardUserDefaults] stringForKey:@"server_url"] ?: @"";
+	self.tokenField = [self fieldAtY:236 placeholder:@"Official Instagram access token" secure:YES];
 	self.loginButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
-	self.loginButton.frame = CGRectMake(20, 306, width, 44);
-	[self.loginButton setTitle:@"Log In" forState:UIControlStateNormal];
+	self.loginButton.frame = CGRectMake(20, 294, width, 44);
+	[self.loginButton setTitle:@"Connect" forState:UIControlStateNormal];
 	[self.loginButton addTarget:self action:@selector(login) forControlEvents:UIControlEventTouchUpInside];
 	[self.view addSubview:self.loginButton];
 	self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleGray];
-	self.spinner.center = CGPointMake(self.view.bounds.size.width / 2.0, 372);
+	self.spinner.center = CGPointMake(self.view.bounds.size.width / 2.0, 360);
 	[self.view addSubview:self.spinner];
-	self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 398, width, 72)];
+	self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 386, width, 72)];
 	self.statusLabel.font = [UIFont systemFontOfSize:13];
 	self.statusLabel.textColor = [UIColor darkGrayColor];
 	self.statusLabel.textAlignment = NSTextAlignmentCenter;
@@ -63,72 +67,71 @@
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField
 {
-	if (textField == self.serverField) [self.usernameField becomeFirstResponder];
-	else if (textField == self.usernameField) [self.passwordField becomeFirstResponder];
+	if (textField == self.serverField) [self.tokenField becomeFirstResponder];
 	else [self login];
 	return YES;
+}
+
+- (BOOL)isPrivateHTTPHost:(NSString *)host
+{
+	if ([host isEqualToString:@"localhost"] || [host isEqualToString:@"::1"]) return YES;
+	NSArray *parts = [host componentsSeparatedByString:@"."];
+	if ([parts count] != 4) return NO;
+	NSInteger first = [[parts objectAtIndex:0] integerValue];
+	NSInteger second = [[parts objectAtIndex:1] integerValue];
+	NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+	for (NSString *part in parts) {
+		if ([part length] == 0 || [part rangeOfCharacterFromSet:nonDigits].location != NSNotFound ||
+			[part integerValue] < 0 || [part integerValue] > 255) return NO;
+	}
+	return first == 10 || first == 127 || (first == 192 && second == 168) ||
+		(first == 172 && second >= 16 && second <= 31);
 }
 
 - (void)login
 {
 	NSString *server = [self.serverField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	while ([server hasSuffix:@"/"]) server = [server substringToIndex:[server length] - 1];
-	NSString *username = [self.usernameField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-	NSString *password = self.passwordField.text;
+	NSString *token = [self.tokenField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	NSURL *serverURL = [NSURL URLWithString:server];
-	if ([server length] == 0 || [username length] == 0 || [password length] == 0 ||
-		!([server hasPrefix:@"http://"] || [server hasPrefix:@"https://"]) ||
-		[serverURL.host length] == 0) {
-		[self showError:@"Enter a valid server URL, username, and password."];
+	BOOL https = [server hasPrefix:@"https://"];
+	BOOL safeHTTP = [server hasPrefix:@"http://"] && [self isPrivateHTTPHost:serverURL.host];
+	if ([server length] == 0 || [token length] == 0 || (!https && !safeHTTP) || [serverURL.host length] == 0) {
+		[self showError:@"Enter an HTTPS relay URL (or a private-LAN HTTP URL) and an official access token."];
 		return;
 	}
 	[self.view endEditing:YES];
 	self.loginButton.enabled = NO;
-	self.statusLabel.text = @"Connecting to bridge…";
+	self.statusLabel.text = @"Verifying official API access...";
 	[self.spinner startAnimating];
-	[APIClient post:@"/api/login" parameters:@{@"username": username, @"password": password} serverURL:server
+	[APIClient post:@"/api/v1/auth" parameters:@{@"access_token": token} serverURL:server
 		 completion:^(id result, NSError *error) {
-		NSString *token = [result isKindOfClass:[NSDictionary class]] ? result[@"access_token"] : nil;
-		if (error == nil && [token length] > 0) {
-			[self finishLoginWithToken:token error:nil server:server username:username password:password];
-		} else {
-			NSError *loginError = error ?: [NSError errorWithDomain:APIClientErrorDomain code:APIClientErrorInvalidResponse
-				userInfo:@{NSLocalizedDescriptionKey: @"The bridge did not return a session token. Retry sign-in."}];
-			[self finishLoginWithToken:nil error:loginError server:server username:username password:password];
+		self.loginButton.enabled = YES;
+		[self.spinner stopAnimating];
+		if (error != nil || ![result isKindOfClass:[NSDictionary class]] || [result[@"username"] length] == 0) {
+			NSString *message = error ? [APIClient messageForError:error] : @"The relay could not verify this access token.";
+			self.statusLabel.text = message;
+			[self showError:message];
+			return;
 		}
+		if (![KeychainStore setString:token forKey:@"meta_access_token"] ||
+			![KeychainStore setString:result[@"username"] forKey:@"account_username"]) {
+			[KeychainStore clearSessionCredentials];
+			self.statusLabel.text = @"Sign-in succeeded, but the access token could not be saved in Keychain.";
+			[self showError:self.statusLabel.text];
+			return;
+		}
+		NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+		[defaults setObject:server forKey:@"server_url"];
+		[defaults synchronize];
+		self.statusLabel.text = @"Connected.";
+		[[NSNotificationCenter defaultCenter] postNotificationName:@"NyxogramDidLogin" object:nil];
 	}];
-}
-
-- (void)finishLoginWithToken:(NSString *)token error:(NSError *)error server:(NSString *)server username:(NSString *)username password:(NSString *)password
-{
-	self.loginButton.enabled = YES;
-	[self.spinner stopAnimating];
-	if (error != nil) {
-		NSString *message = [APIClient messageForError:error];
-		self.statusLabel.text = message;
-		[self showError:message];
-		return;
-	}
-	BOOL savedToken = [KeychainStore setString:token forKey:@"bridge_token"];
-	BOOL savedPassword = [KeychainStore setString:password forKey:@"instagram_password"];
-	if (!savedToken || !savedPassword) {
-		[KeychainStore clearSessionCredentials];
-		NSString *message = @"Sign-in succeeded, but credentials could not be saved securely. Check Keychain access and retry.";
-		self.statusLabel.text = message;
-		[self showError:message];
-		return;
-	}
-	NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-	[defaults setObject:server forKey:@"server_url"];
-	[defaults setObject:username forKey:@"username"];
-	[defaults synchronize];
-	self.statusLabel.text = @"Signed in.";
-	[[NSNotificationCenter defaultCenter] postNotificationName:@"MyiOS7DidLogin" object:nil];
 }
 
 - (void)showError:(NSString *)message
 {
-	UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Sign In" message:message delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil];
+	UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Nyxogram" message:message delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil];
 	[alert show];
 }
 

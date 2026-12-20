@@ -2,6 +2,7 @@
 #import "APIClient.h"
 #import "KeychainStore.h"
 #import "StoryViewController.h"
+#import "CommentsViewController.h"
 #import <MediaPlayer/MediaPlayer.h>
 
 @interface FeedViewController ()
@@ -12,6 +13,7 @@
 @property (nonatomic, assign) NSTimeInterval lastTapTime;
 @property (nonatomic, assign) BOOL isLoadingFeed;
 @property (nonatomic, assign) BOOL feedHasMore;
+@property (nonatomic, strong) UIRefreshControl *pullRefreshControl;
 @property (nonatomic, strong) MPMoviePlayerViewController *movieController;
 @property (nonatomic, strong) UIView *emptyStateView;
 @property (nonatomic, strong) UILabel *emptyStateLabel;
@@ -32,8 +34,14 @@
 	self.feedHasMore = YES;
 	self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Log Out"
 		style:UIBarButtonItemStyleBordered target:self action:@selector(logOut)];
-	self.refreshControl = [[UIRefreshControl alloc] init];
-	[self.refreshControl addTarget:self action:@selector(refreshFeed) forControlEvents:UIControlEventValueChanged];
+	Class refreshControlClass = NSClassFromString(@"UIRefreshControl");
+	if (refreshControlClass != Nil) {
+		self.pullRefreshControl = [[refreshControlClass alloc] init];
+		[self.pullRefreshControl addTarget:self action:@selector(refreshFeed) forControlEvents:UIControlEventValueChanged];
+		if ([self respondsToSelector:@selector(setRefreshControl:)]) {
+			[self performSelector:@selector(setRefreshControl:) withObject:self.pullRefreshControl];
+		}
+	}
 	UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 88)];
 	header.autoresizingMask = UIViewAutoresizingFlexibleWidth;
 	self.storyScrollView = [[UIScrollView alloc] initWithFrame:header.bounds];
@@ -64,11 +72,11 @@
 - (void)refreshFeed
 {
 	if (self.isLoadingFeed) {
-		[self.refreshControl endRefreshing];
+		[self.pullRefreshControl endRefreshing];
 		return;
 	}
 	self.isLoadingFeed = YES;
-	[APIClient get:@"/api/feed" completion:^(id result, NSError *error) {
+	[APIClient get:@"/api/v1/feed" completion:^(id result, NSError *error) {
 		NSArray *receivedItems = [result[@"items"] isKindOfClass:[NSArray class]] ? result[@"items"] : nil;
 		if (receivedItems != nil) {
 			NSMutableArray *combined = [self.feedItems mutableCopy];
@@ -99,7 +107,7 @@
 			}
 		}
 		self.isLoadingFeed = NO;
-		[self.refreshControl endRefreshing];
+		[self.pullRefreshControl endRefreshing];
 	}];
 }
 
@@ -126,7 +134,7 @@
 
 - (void)refreshStories
 {
-	[APIClient get:@"/api/stories" completion:^(id result, NSError *error) {
+	[APIClient get:@"/api/v1/story" completion:^(id result, NSError *error) {
 		if ([result[@"users"] isKindOfClass:[NSArray class]]) {
 			self.storyUsers = result[@"users"];
 			[self renderStoryTray];
@@ -194,9 +202,9 @@
 
 - (void)logOut
 {
-	[APIClient post:@"/api/logout" parameters:@{} completion:^(id result, NSError *error) {
+	[APIClient post:@"/api/v1/auth/logout" parameters:@{} completion:^(id result, NSError *error) {
 		[KeychainStore clearSessionCredentials];
-		[[NSNotificationCenter defaultCenter] postNotificationName:@"MyiOS7AuthenticationExpired" object:nil];
+		[[NSNotificationCenter defaultCenter] postNotificationName:@"NyxogramAuthenticationExpired" object:nil];
 		if (error != nil) {
 			[self showError:[APIClient messageForError:error]];
 		}
@@ -210,7 +218,7 @@
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath
 {
-	return 340.0;
+	return 382.0;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
@@ -260,6 +268,24 @@
 		[imageRetry setTitle:@"Retry image" forState:UIControlStateNormal];
 		[imageRetry addTarget:self action:@selector(retryFeedImage:) forControlEvents:UIControlEventTouchUpInside];
 		[cell.contentView addSubview:imageRetry];
+		UIButton *commentsButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+		commentsButton.frame = CGRectMake(10, 338, 106, 34);
+		commentsButton.tag = 106;
+		commentsButton.autoresizingMask = UIViewAutoresizingFlexibleTopMargin;
+		[commentsButton setTitle:@"Comments" forState:UIControlStateNormal];
+		[commentsButton addTarget:self action:@selector(openComments:) forControlEvents:UIControlEventTouchUpInside];
+		[cell.contentView addSubview:commentsButton];
+		UIButton *likeButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+		likeButton.frame = CGRectMake(124, 338, 90, 34);
+		likeButton.tag = 107;
+		likeButton.autoresizingMask = UIViewAutoresizingFlexibleTopMargin;
+		[likeButton addTarget:self action:@selector(likeFeedItem:) forControlEvents:UIControlEventTouchUpInside];
+		[cell.contentView addSubview:likeButton];
+		UILabel *likeCount = [[UILabel alloc] initWithFrame:CGRectMake(220, 338, 100, 34)];
+		likeCount.tag = 108;
+		likeCount.font = [UIFont systemFontOfSize:12];
+		likeCount.autoresizingMask = UIViewAutoresizingFlexibleTopMargin;
+		[cell.contentView addSubview:likeCount];
 	}
 	NSDictionary *item = self.feedItems[indexPath.row];
 	((UILabel *)[cell.contentView viewWithTag:101]).text = item[@"username"] ?: @"";
@@ -268,6 +294,11 @@
 	UILabel *placeholder = (UILabel *)[cell.contentView viewWithTag:104];
 	UIButton *imageRetry = (UIButton *)[cell.contentView viewWithTag:105];
 	UIButton *playButton = (UIButton *)[cell.contentView viewWithTag:103];
+	UIButton *commentsButton = (UIButton *)[cell.contentView viewWithTag:106];
+	commentsButton.hidden = [item[@"id"] length] == 0;
+	BOOL liked = [item[@"has_liked"] boolValue];
+	[(UIButton *)[cell.contentView viewWithTag:107] setTitle:(liked ? @"♥ Liked" : @"♥ Like") forState:UIControlStateNormal];
+	((UILabel *)[cell.contentView viewWithTag:108]).text = [NSString stringWithFormat:@"%@ likes", item[@"like_count"] ?: @0];
 	playButton.hidden = ![item[@"media_type"] isEqualToString:@"video"] || [item[@"video_url"] length] == 0;
 	photo.image = nil;
 	photo.accessibilityIdentifier = item[@"image_url"];
@@ -280,6 +311,57 @@
 			placeholder.hidden = image != nil;
 			placeholder.text = image != nil ? @"" : @"Image unavailable";
 			imageRetry.hidden = image != nil;
+		}
+
+		- (void)likeFeedItem:(UIButton *)button
+		{
+			UITableViewCell *ownerCell = (UITableViewCell *)button.superview.superview;
+			NSIndexPath *indexPath = [self.tableView indexPathForCell:ownerCell];
+			if (indexPath == nil || indexPath.row >= [self.feedItems count]) return;
+			[self toggleLikeAtIndexPath:indexPath];
+		}
+
+		- (void)toggleLikeAtIndexPath:(NSIndexPath *)indexPath
+		{
+			NSMutableDictionary *item = [self.feedItems[indexPath.row] mutableCopy];
+			BOOL wasLiked = [item[@"has_liked"] boolValue];
+			NSInteger oldCount = [item[@"like_count"] integerValue];
+			NSString *mediaID = item[@"id"];
+			if ([mediaID length] == 0) return;
+			item[@"has_liked"] = @(!wasLiked);
+			item[@"like_count"] = @(MAX(0, oldCount + (wasLiked ? -1 : 1)));
+			NSMutableArray *updated = [self.feedItems mutableCopy];
+			updated[indexPath.row] = item;
+			self.feedItems = updated;
+			[self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+			[APIClient post:@"/api/v1/like" parameters:@{@"media_id": mediaID, @"unlike": @(wasLiked)} completion:^(id result, NSError *error) {
+				if (error == nil) return;
+				for (NSUInteger index = 0; index < [self.feedItems count]; index++) {
+					if ([self.feedItems[index][@"id"] isEqualToString:mediaID]) {
+						NSMutableDictionary *rollback = [self.feedItems[index] mutableCopy];
+						rollback[@"has_liked"] = @(wasLiked);
+						rollback[@"like_count"] = @(oldCount);
+						NSMutableArray *rollbackItems = [self.feedItems mutableCopy];
+						rollbackItems[index] = rollback;
+						self.feedItems = rollbackItems;
+						NSIndexPath *rollbackPath = [NSIndexPath indexPathForRow:index inSection:0];
+						[self.tableView reloadRowsAtIndexPaths:@[rollbackPath] withRowAnimation:UITableViewRowAnimationNone];
+						break;
+					}
+				}
+				[self showError:[APIClient messageForError:error]];
+			}];
+		}
+
+		- (void)openComments:(UIButton *)button
+		{
+			UITableViewCell *ownerCell = (UITableViewCell *)button.superview.superview;
+			NSIndexPath *indexPath = [self.tableView indexPathForCell:ownerCell];
+			if (indexPath == nil || indexPath.row >= [self.feedItems count]) return;
+			NSString *mediaID = self.feedItems[indexPath.row][@"id"];
+			if ([mediaID length] == 0) return;
+			CommentsViewController *comments = [[CommentsViewController alloc] initWithMediaID:mediaID];
+			[self.navigationController pushViewController:comments animated:YES];
 		}
 	}];
 	cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -302,7 +384,7 @@
 		placeholder.hidden = NO;
 		placeholder.text = @"Loading image...";
 		retry.hidden = YES;
-		[APIClient get:[NSString stringWithFormat:@"/api/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
+		[APIClient get:[NSString stringWithFormat:@"/api/v1/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
 			if (error == nil && [refreshed isKindOfClass:[NSDictionary class]] &&
 				[photo.accessibilityIdentifier isEqualToString:mediaID]) {
 				NSMutableArray *updated = [self.feedItems mutableCopy];
@@ -342,7 +424,7 @@
 	NSNumber *reason = notification.userInfo[MPMoviePlayerPlaybackDidFinishReasonUserInfoKey];
 	if (reason.integerValue == MPMovieFinishReasonPlaybackError && [self.movieMediaID length] > 0) {
 		NSString *mediaID = self.movieMediaID;
-		[APIClient get:[NSString stringWithFormat:@"/api/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
+		[APIClient get:[NSString stringWithFormat:@"/api/v1/media/%@", mediaID] completion:^(id refreshed, NSError *error) {
 			if (error == nil && [refreshed isKindOfClass:[NSDictionary class]]) {
 				[self replaceFeedItem:refreshed mediaID:mediaID];
 			} else {
@@ -372,10 +454,7 @@
 {
 	NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
 	if (self.lastTappedRow == indexPath.row && now - self.lastTapTime < 0.45) {
-		NSDictionary *item = self.feedItems[indexPath.row];
-		[APIClient post:@"/api/like" parameters:@{@"media_id": item[@"id"] ?: @""} completion:^(id result, NSError *error) {
-			if (error != nil) [self showError:error.localizedDescription];
-		}];
+		[self toggleLikeAtIndexPath:indexPath];
 		self.lastTappedRow = -1;
 	} else {
 		self.lastTappedRow = indexPath.row;
