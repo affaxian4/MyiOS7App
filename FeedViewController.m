@@ -312,60 +312,60 @@
 			placeholder.text = image != nil ? @"" : @"Image unavailable";
 			imageRetry.hidden = image != nil;
 		}
-
-		- (void)likeFeedItem:(UIButton *)button
-		{
-			UITableViewCell *ownerCell = (UITableViewCell *)button.superview.superview;
-			NSIndexPath *indexPath = [self.tableView indexPathForCell:ownerCell];
-			if (indexPath == nil || indexPath.row >= [self.feedItems count]) return;
-			[self toggleLikeAtIndexPath:indexPath];
-		}
-
-		- (void)toggleLikeAtIndexPath:(NSIndexPath *)indexPath
-		{
-			NSMutableDictionary *item = [self.feedItems[indexPath.row] mutableCopy];
-			BOOL wasLiked = [item[@"has_liked"] boolValue];
-			NSInteger oldCount = [item[@"like_count"] integerValue];
-			NSString *mediaID = item[@"id"];
-			if ([mediaID length] == 0) return;
-			item[@"has_liked"] = @(!wasLiked);
-			item[@"like_count"] = @(MAX(0, oldCount + (wasLiked ? -1 : 1)));
-			NSMutableArray *updated = [self.feedItems mutableCopy];
-			updated[indexPath.row] = item;
-			self.feedItems = updated;
-			[self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
-			[APIClient post:@"/api/v1/like" parameters:@{@"media_id": mediaID, @"unlike": @(wasLiked)} completion:^(id result, NSError *error) {
-				if (error == nil) return;
-				for (NSUInteger index = 0; index < [self.feedItems count]; index++) {
-					if ([self.feedItems[index][@"id"] isEqualToString:mediaID]) {
-						NSMutableDictionary *rollback = [self.feedItems[index] mutableCopy];
-						rollback[@"has_liked"] = @(wasLiked);
-						rollback[@"like_count"] = @(oldCount);
-						NSMutableArray *rollbackItems = [self.feedItems mutableCopy];
-						rollbackItems[index] = rollback;
-						self.feedItems = rollbackItems;
-						NSIndexPath *rollbackPath = [NSIndexPath indexPathForRow:index inSection:0];
-						[self.tableView reloadRowsAtIndexPaths:@[rollbackPath] withRowAnimation:UITableViewRowAnimationNone];
-						break;
-					}
-				}
-				[self showError:[APIClient messageForError:error]];
-			}];
-		}
-
-		- (void)openComments:(UIButton *)button
-		{
-			UITableViewCell *ownerCell = (UITableViewCell *)button.superview.superview;
-			NSIndexPath *indexPath = [self.tableView indexPathForCell:ownerCell];
-			if (indexPath == nil || indexPath.row >= [self.feedItems count]) return;
-			NSString *mediaID = self.feedItems[indexPath.row][@"id"];
-			if ([mediaID length] == 0) return;
-			CommentsViewController *comments = [[CommentsViewController alloc] initWithMediaID:mediaID];
-			[self.navigationController pushViewController:comments animated:YES];
-		}
 	}];
 	cell.selectionStyle = UITableViewCellSelectionStyleNone;
 	return cell;
+}
+
+- (void)likeFeedItem:(UIButton *)button
+{
+	UITableViewCell *ownerCell = (UITableViewCell *)button.superview.superview;
+	NSIndexPath *indexPath = [self.tableView indexPathForCell:ownerCell];
+	if (indexPath == nil || indexPath.row >= [self.feedItems count]) return;
+	[self toggleLikeAtIndexPath:indexPath];
+}
+
+- (void)toggleLikeAtIndexPath:(NSIndexPath *)indexPath
+{
+	NSMutableDictionary *item = [self.feedItems[indexPath.row] mutableCopy];
+	BOOL wasLiked = [item[@"has_liked"] boolValue];
+	NSInteger oldCount = [item[@"like_count"] integerValue];
+	NSString *mediaID = item[@"id"];
+	if ([mediaID length] == 0) return;
+	item[@"has_liked"] = @(!wasLiked);
+	item[@"like_count"] = @(MAX(0, oldCount + (wasLiked ? -1 : 1)));
+	NSMutableArray *updated = [self.feedItems mutableCopy];
+	updated[indexPath.row] = item;
+	self.feedItems = updated;
+	[self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+	[APIClient post:@"/api/v1/like" parameters:@{@"media_id": mediaID, @"unlike": @(wasLiked)} completion:^(id result, NSError *error) {
+		if (error == nil) return;
+		for (NSUInteger index = 0; index < [self.feedItems count]; index++) {
+			if ([self.feedItems[index][@"id"] isEqualToString:mediaID]) {
+				NSMutableDictionary *rollback = [self.feedItems[index] mutableCopy];
+				rollback[@"has_liked"] = @(wasLiked);
+				rollback[@"like_count"] = @(oldCount);
+				NSMutableArray *rollbackItems = [self.feedItems mutableCopy];
+				rollbackItems[index] = rollback;
+				self.feedItems = rollbackItems;
+				NSIndexPath *rollbackPath = [NSIndexPath indexPathForRow:index inSection:0];
+				[self.tableView reloadRowsAtIndexPaths:@[rollbackPath] withRowAnimation:UITableViewRowAnimationNone];
+				break;
+			}
+		}
+		[self showError:[APIClient messageForError:error]];
+	}];
+}
+
+- (void)openComments:(UIButton *)button
+{
+	UITableViewCell *ownerCell = (UITableViewCell *)button.superview.superview;
+	NSIndexPath *indexPath = [self.tableView indexPathForCell:ownerCell];
+	if (indexPath == nil || indexPath.row >= [self.feedItems count]) return;
+	NSString *mediaID = self.feedItems[indexPath.row][@"id"];
+	if ([mediaID length] == 0) return;
+	CommentsViewController *comments = [[CommentsViewController alloc] initWithMediaID:mediaID];
+	[self.navigationController pushViewController:comments animated:YES];
 }
 
 - (void)retryFeedImage:(UIButton *)button
