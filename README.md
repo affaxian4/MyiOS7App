@@ -22,10 +22,10 @@ The API is:
 | Method and path | Purpose |
 | --- | --- |
 | `POST /api/login` | Accept `username` and `password`, return a bearer token |
-| `GET /api/feed` | Return normalized feed `items` |
+| `GET /api/feed` | Return the next normalized feed page as `items`, with `has_more` and `next_max_id` |
 | `GET /api/stories` | Return normalized story `users` and their `items` |
-| `GET /api/reels` | Return normalized Reel `items` |
-| `POST /api/like` | Accept a `media_id` and like it |
+| `GET /api/reels` | Return the next normalized Reel page as `items`, with `has_more` and `next_max_id` |
+| `POST /api/like` | Accept a `media_id` and optional boolean `unlike` to like or unlike it |
 | `POST /api/upload` | Accept multipart `photo` and `caption` |
 | `POST /api/logout` | Revoke the current bearer token |
 

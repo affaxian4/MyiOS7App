@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import defaultdict
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -27,6 +28,23 @@ VIDEO_CACHE = Path(os.environ.get("VIDEO_CACHE_DIR", tempfile.gettempdir())) / "
 STATE_LOCK = threading.RLock()
 VIDEO_SOURCES = {}
 LOGIN_ATTEMPTS = {}
+CREATORS = (
+    "instagram", "natgeo", "nasa", "9gag", "discovery", "justinbieber",
+    "cristiano", "nba", "natgeotravel", "therock", "marvel", "pubity",
+)
+FEED_POOL = defaultdict(list)
+REELS_POOL = defaultdict(list)
+SEEN_IDS = {"feed": defaultdict(set), "reels": defaultdict(set)}
+FEED_CURSOR = {}
+REELS_CURSOR = {}
+FEED_TIMELINE_DONE = defaultdict(bool)
+REELS_SOURCE_INDEX = defaultdict(int)
+CREATOR_INDEX = {"feed": defaultdict(int), "reels": defaultdict(int)}
+POOL_LOCKS = {}
+POOL_LOCKS_LOCK = threading.Lock()
+VIDEO_CACHE_LOCKS = {}
+VIDEO_CACHE_LOCKS_LOCK = threading.Lock()
+VIDEO_CACHE_IN_PROGRESS = set()
 VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,160}$")
 MAX_VIDEO_BYTES = 100 * 1024 * 1024
 VIDEO_URL_TTL = 12 * 60 * 60
@@ -34,11 +52,12 @@ VIDEO_URL_TTL = 12 * 60 * 60
 
 def _read_state():
     if not SESSION_PATH.exists():
-        return {"users": {}, "tokens": {}, "video_secret": secrets.token_hex(32)}
+        return {"users": {}, "tokens": {}, "pagination": {}, "video_secret": secrets.token_hex(32)}
     with SESSION_PATH.open("r", encoding="utf-8") as state_file:
         state = json.load(state_file)
     state.setdefault("users", {})
     state.setdefault("tokens", {})
+    state.setdefault("pagination", {})
     state.setdefault("video_secret", secrets.token_hex(32))
     return state
 
@@ -209,7 +228,7 @@ def _normalize_media(media):
     return result
 
 
-def _items(result):
+def _raw_items(result):
     if result is None:
         return []
     if isinstance(result, dict):
@@ -219,14 +238,247 @@ def _items(result):
     return list(result)
 
 
+def _items(result):
+    return _raw_items(result)
+
+
 def _feed_items(payload):
-    entries = _items(payload)
+    if isinstance(payload, dict):
+        entries = payload.get("feed_items") or payload.get("items") or []
+    else:
+        entries = _raw_items(payload)
     normalized = []
     for entry in entries:
         media = _media_value(entry, "media_or_ad") or _media_value(entry, "media") or entry
         if media:
             normalized.append(_normalize_media(media))
     return normalized
+
+
+def _pool_lock(username, kind):
+    key = (username, kind)
+    with POOL_LOCKS_LOCK:
+        if key not in POOL_LOCKS:
+            POOL_LOCKS[key] = threading.Lock()
+        return POOL_LOCKS[key]
+
+
+def _restore_pool_state(username, kind):
+    seen = SEEN_IDS[kind][username]
+    if seen:
+        return
+    with STATE_LOCK:
+        saved = STATE["pagination"].get(username, {}).get(kind, {})
+        seen.update(str(media_id) for media_id in saved.get("seen_ids", []))
+        if kind == "feed":
+            FEED_CURSOR[username] = saved.get("next_max_id")
+            FEED_TIMELINE_DONE[username] = bool(saved.get("timeline_done", False))
+        else:
+            REELS_CURSOR[username] = saved.get("last_media_pk")
+            REELS_SOURCE_INDEX[username] = int(saved.get("source_index", 0))
+        CREATOR_INDEX[kind][username] = int(saved.get("creator_index", 0))
+
+
+def _save_pool_state(username, kind):
+    with STATE_LOCK:
+        records = STATE["pagination"].setdefault(username, {})
+        record = records.setdefault(kind, {})
+        record["seen_ids"] = sorted(SEEN_IDS[kind][username])
+        record["creator_index"] = CREATOR_INDEX[kind][username]
+        if kind == "feed":
+            record["next_max_id"] = FEED_CURSOR.get(username)
+            record["timeline_done"] = FEED_TIMELINE_DONE[username]
+        else:
+            record["last_media_pk"] = REELS_CURSOR.get(username)
+            record["source_index"] = REELS_SOURCE_INDEX[username]
+        _write_state(STATE)
+
+
+def _unique_pool_items(username, kind, items):
+    pool = FEED_POOL[username] if kind == "feed" else REELS_POOL[username]
+    seen = SEEN_IDS[kind][username]
+    queued = {str(item.get("id", "")) for item in pool}
+    for item in items:
+        media_id = str(item.get("id", ""))
+        if media_id and media_id not in seen and media_id not in queued:
+            pool.append(item)
+            queued.add(media_id)
+
+
+def _creator_medias(client, creator, kind):
+    user_id = client.user_id_from_username(creator)
+    if kind == "feed":
+        return client.user_medias(user_id, amount=20)
+    return client.user_clips(user_id, amount=20)
+
+
+def _next_creator_page(client, username, kind):
+    index = CREATOR_INDEX[kind][username]
+    CREATOR_INDEX[kind][username] = index + 1
+    creator = CREATORS[index % len(CREATORS)]
+    try:
+        medias = _creator_medias(client, creator, kind)
+    except Exception:
+        app.logger.info("Could not load %s media for @%s", kind, creator, exc_info=True)
+        return []
+    return [_normalize_media(media) for media in medias]
+
+
+def _next_feed_page(client, username):
+    if not FEED_TIMELINE_DONE[username]:
+        cursor = FEED_CURSOR.get(username)
+        try:
+            payload = client.get_timeline_feed(max_id=cursor)
+            paging = payload.get("paging_info", {}) if isinstance(payload, dict) else {}
+            next_cursor = (
+                paging.get("next_max_id")
+                or paging.get("max_id")
+                or payload.get("next_max_id")
+                or payload.get("max_id")
+            ) if isinstance(payload, dict) else None
+            if next_cursor and str(next_cursor) != str(cursor or ""):
+                FEED_CURSOR[username] = str(next_cursor)
+            else:
+                FEED_TIMELINE_DONE[username] = True
+            items = _feed_items(payload)
+            if items:
+                return items
+        except Exception:
+            app.logger.info("Timeline feed page failed; trying creator media", exc_info=True)
+            FEED_TIMELINE_DONE[username] = True
+    return _next_creator_page(client, username, "feed")
+
+
+def _reel_id(media):
+    media_id = _media_value(media, "pk") or _media_value(media, "id")
+    if media_id is None:
+        return None
+    return str(media_id).split("_", 1)[0]
+
+
+def _next_reels_page(client, username):
+    source_index = REELS_SOURCE_INDEX[username]
+    methods = ("reels", "explore_reels")
+    if source_index < len(methods):
+        method = getattr(client, methods[source_index], None)
+        if callable(method):
+            cursor = REELS_CURSOR.get(username)
+            try:
+                kwargs = {"amount": 20}
+                if cursor:
+                    kwargs["last_media_pk"] = int(cursor)
+                medias = method(**kwargs)
+                if medias:
+                    REELS_CURSOR[username] = _reel_id(medias[-1]) or cursor
+                    return [_normalize_media(media) for media in medias]
+            except Exception:
+                app.logger.info("%s Reel page failed; trying creator media", methods[source_index], exc_info=True)
+        REELS_SOURCE_INDEX[username] = source_index + 1
+        REELS_CURSOR[username] = None
+    return _next_creator_page(client, username, "reels")
+
+
+def _take_pool_page(client, username, kind, count=10):
+    with _pool_lock(username, kind):
+        _restore_pool_state(username, kind)
+        pool = FEED_POOL[username] if kind == "feed" else REELS_POOL[username]
+        refill_attempts = 0
+        while len(pool) < count and refill_attempts < len(CREATORS) + 3:
+            refill_attempts += 1
+            items = _next_feed_page(client, username) if kind == "feed" else _next_reels_page(client, username)
+            _unique_pool_items(username, kind, items)
+        result = []
+        seen = SEEN_IDS[kind][username]
+        while pool and len(result) < count:
+            item = pool.pop(0)
+            media_id = str(item.get("id", ""))
+            if not media_id or media_id in seen:
+                continue
+            seen.add(media_id)
+            result.append(item)
+        _save_pool_state(username, kind)
+        return result, True, (FEED_CURSOR.get(username) if kind == "feed" else REELS_CURSOR.get(username))
+
+
+def _video_cache_lock(media_id):
+    with VIDEO_CACHE_LOCKS_LOCK:
+        if media_id not in VIDEO_CACHE_LOCKS:
+            VIDEO_CACHE_LOCKS[media_id] = threading.Lock()
+        return VIDEO_CACHE_LOCKS[media_id]
+
+
+def _cache_video(media_id, source_url):
+    if not media_id or not source_url or not _trusted_video_url(source_url):
+        raise ValueError("Video source is unavailable or untrusted.")
+    VIDEO_CACHE.mkdir(parents=True, exist_ok=True)
+    cached_path = VIDEO_CACHE / (hashlib.sha256(media_id.encode("utf-8")).hexdigest() + ".mp4")
+    with _video_cache_lock(media_id):
+        if cached_path.exists():
+            return cached_path
+        input_path = None
+        output_path = str(cached_path) + ".tmp.mp4"
+        try:
+            response = requests.get(source_url, stream=True, timeout=(10, 45), allow_redirects=True)
+            if not _trusted_video_url(response.url):
+                response.close()
+                raise ValueError("Untrusted video source.")
+            response.raise_for_status()
+            total = 0
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".video") as source_file:
+                input_path = source_file.name
+                for chunk in response.iter_content(chunk_size=1024 * 256):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_VIDEO_BYTES:
+                        raise ValueError("Video exceeds the download size limit.")
+                    source_file.write(chunk)
+            response.close()
+            subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-y", "-i", input_path,
+                    "-vf", "scale='if(gt(iw,ih),min(854,iw),min(480,iw))':'if(gt(iw,ih),min(480,ih),min(854,ih))':force_original_aspect_ratio=decrease",
+                    "-r", "30",
+                    "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2",
+                    "-movflags", "+faststart", output_path,
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180,
+            )
+            os.replace(output_path, str(cached_path))
+            return cached_path
+        finally:
+            for path in (input_path, output_path):
+                if path and os.path.exists(path):
+                    os.unlink(path)
+
+
+def _precache_videos(items, limit=3):
+    count = 0
+    for item in items:
+        media_id = str(item.get("id", ""))
+        with STATE_LOCK:
+            source_url = VIDEO_SOURCES.get(media_id)
+        if item.get("media_type") != "video" or not source_url:
+            continue
+        with VIDEO_CACHE_LOCKS_LOCK:
+            if media_id in VIDEO_CACHE_IN_PROGRESS:
+                continue
+            VIDEO_CACHE_IN_PROGRESS.add(media_id)
+
+        def precache(key=media_id, url=source_url):
+            try:
+                _cache_video(key, url)
+            except Exception:
+                app.logger.info("Video precache failed for media %s", key, exc_info=True)
+            finally:
+                with VIDEO_CACHE_LOCKS_LOCK:
+                    VIDEO_CACHE_IN_PROGRESS.discard(key)
+
+        threading.Thread(target=precache, name="video-precache-{}".format(media_id), daemon=True).start()
+        count += 1
+        if count >= limit:
+            break
 
 
 def _stories_for(client):
@@ -289,24 +541,6 @@ def _stories_for(client):
     return list(users.values())
 
 
-def _reels_for(client):
-    for method_name in ("reels", "explore_reels", "clips_medias", "get_reels_tray", "user_clips"):
-        method = getattr(client, method_name, None)
-        if not callable(method):
-            continue
-        try:
-            if method_name == "user_clips":
-                result = method(getattr(client, "user_id", None), amount=20)
-            elif method_name in ("reels", "explore_reels"):
-                result = method(amount=20)
-            else:
-                result = method()
-            return [_normalize_media(media) for media in _items(result)]
-        except Exception:
-            continue
-    raise RuntimeError("This instagrapi version does not provide a working Reels feed.")
-
-
 def _current_client():
     username = _authenticated_username()
     if not username:
@@ -362,8 +596,10 @@ def feed():
     if error:
         return error
     try:
-        medias = client.get_timeline_feed()
-        return jsonify({"items": _feed_items(medias)})
+        username = _authenticated_username()
+        items, has_more, next_max_id = _take_pool_page(client, username, "feed")
+        _precache_videos(items)
+        return jsonify({"items": items, "has_more": has_more, "next_max_id": next_max_id})
     except Exception:
         app.logger.exception("Feed request failed")
         return _json_error("Could not load the feed. Try signing in again.", 502)
@@ -387,7 +623,10 @@ def reels():
     if error:
         return error
     try:
-        return jsonify({"items": _reels_for(client)})
+        username = _authenticated_username()
+        items, has_more, next_max_id = _take_pool_page(client, username, "reels")
+        _precache_videos(items)
+        return jsonify({"items": items, "has_more": has_more, "next_max_id": next_max_id})
     except Exception:
         app.logger.exception("Reels request failed")
         return _json_error("Could not load Reels.", 502)
@@ -402,9 +641,15 @@ def like():
     media_id = str(payload.get("media_id", "")).strip()
     if not media_id or len(media_id) > 160:
         return _json_error("A valid media_id is required.", 400)
+    unlike = payload.get("unlike", False)
+    if not isinstance(unlike, bool):
+        return _json_error("The unlike field must be a boolean.", 400)
     try:
-        client.media_like(media_id)
-        return jsonify({"success": True, "id": media_id})
+        if unlike:
+            client.media_unlike(media_id)
+        else:
+            client.media_like(media_id)
+        return jsonify({"success": True, "id": media_id, "has_liked": not unlike})
     except Exception:
         app.logger.exception("Like request failed")
         return _json_error("Could not like this media.", 502)
@@ -471,48 +716,13 @@ def video(media_id):
     if not source_url or not _trusted_video_url(source_url):
         return _json_error("Video source is unavailable.", 404)
 
-    VIDEO_CACHE.mkdir(parents=True, exist_ok=True)
-    cached_path = VIDEO_CACHE / (hashlib.sha256(media_id.encode("utf-8")).hexdigest() + ".mp4")
-    if not cached_path.exists():
-        input_path = None
-        output_path = str(cached_path) + ".tmp.mp4"
-        try:
-            response = requests.get(source_url, stream=True, timeout=(10, 45), allow_redirects=True)
-            if not _trusted_video_url(response.url):
-                response.close()
-                return _json_error("Untrusted video source.", 502)
-            response.raise_for_status()
-            total = 0
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".video") as source_file:
-                input_path = source_file.name
-                for chunk in response.iter_content(chunk_size=1024 * 256):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > MAX_VIDEO_BYTES:
-                        raise ValueError("Video exceeds the download size limit.")
-                    source_file.write(chunk)
-            response.close()
-            subprocess.run(
-                [
-                    "ffmpeg", "-nostdin", "-y", "-i", input_path,
-                    "-vf", "scale='min(720,iw)':-2", "-r", "30",
-                    "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1",
-                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2",
-                    "-movflags", "+faststart", output_path,
-                ],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180,
-            )
-            os.replace(output_path, str(cached_path))
-        except FileNotFoundError:
-            return _json_error("Video conversion is unavailable: install ffmpeg on the bridge host.", 503)
-        except Exception:
-            app.logger.exception("Video conversion failed")
-            return _json_error("Could not prepare an iPhone-compatible video.", 502)
-        finally:
-            for path in (input_path, output_path):
-                if path and os.path.exists(path):
-                    os.unlink(path)
+    try:
+        cached_path = _cache_video(media_id, source_url)
+    except FileNotFoundError:
+        return _json_error("Video conversion is unavailable: install ffmpeg on the bridge host.", 503)
+    except Exception:
+        app.logger.exception("Video conversion failed")
+        return _json_error("Could not prepare an iPhone-compatible video.", 502)
     return send_file(str(cached_path), mimetype="video/mp4", conditional=True, max_age=3600)
 
 

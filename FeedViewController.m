@@ -2,6 +2,7 @@
 #import "APIClient.h"
 #import "KeychainStore.h"
 #import "StoryViewController.h"
+#import <MediaPlayer/MediaPlayer.h>
 
 @interface FeedViewController ()
 @property (nonatomic, strong) NSArray *feedItems;
@@ -9,6 +10,9 @@
 @property (nonatomic, strong) UIScrollView *storyScrollView;
 @property (nonatomic, assign) NSInteger lastTappedRow;
 @property (nonatomic, assign) NSTimeInterval lastTapTime;
+@property (nonatomic, assign) BOOL isLoadingFeed;
+@property (nonatomic, assign) BOOL feedHasMore;
+@property (nonatomic, strong) MPMoviePlayerViewController *movieController;
 @end
 
 @implementation FeedViewController
@@ -20,6 +24,7 @@
 	self.feedItems = @[];
 	self.storyUsers = @[];
 	self.lastTappedRow = -1;
+	self.feedHasMore = YES;
 	self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Log Out"
 		style:UIBarButtonItemStyleBordered target:self action:@selector(logOut)];
 	self.refreshControl = [[UIRefreshControl alloc] init];
@@ -37,15 +42,44 @@
 
 - (void)refreshFeed
 {
+	if (self.isLoadingFeed) {
+		[self.refreshControl endRefreshing];
+		return;
+	}
+	self.isLoadingFeed = YES;
 	[APIClient get:@"/api/feed" completion:^(id result, NSError *error) {
-		if ([result[@"items"] isKindOfClass:[NSArray class]]) {
-			self.feedItems = result[@"items"];
+		NSArray *receivedItems = [result[@"items"] isKindOfClass:[NSArray class]] ? result[@"items"] : nil;
+		if (receivedItems != nil) {
+			NSMutableArray *combined = [self.feedItems mutableCopy];
+			NSMutableSet *knownIDs = [NSMutableSet set];
+			for (NSDictionary *item in combined) {
+				if ([item[@"id"] length] > 0) [knownIDs addObject:item[@"id"]];
+			}
+			for (NSDictionary *item in receivedItems) {
+				NSString *mediaID = item[@"id"];
+				if ([mediaID length] > 0 && ![knownIDs containsObject:mediaID]) {
+					[knownIDs addObject:mediaID];
+					[combined addObject:item];
+				}
+			}
+			self.feedItems = combined;
+			self.feedHasMore = [result[@"has_more"] boolValue] && [receivedItems count] > 0;
 			[self.tableView reloadData];
 		} else if (error != nil) {
 			[self showError:error.localizedDescription];
 		}
+		self.isLoadingFeed = NO;
 		[self.refreshControl endRefreshing];
 	}];
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView
+{
+	if (scrollView != self.tableView || self.isLoadingFeed || !self.feedHasMore) return;
+	CGFloat distanceToBottom = scrollView.contentSize.height - (scrollView.contentOffset.y + scrollView.bounds.size.height);
+	if (distanceToBottom < scrollView.bounds.size.height * 1.5) {
+		[self refreshFeed];
+	}
 }
 
 - (void)refreshStories
@@ -144,11 +178,23 @@
 		caption.font = [UIFont systemFontOfSize:12];
 		caption.autoresizingMask = UIViewAutoresizingFlexibleWidth;
 		[cell.contentView addSubview:caption];
+		UIButton *playButton = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+		playButton.frame = CGRectMake(10, 252, 138, 30);
+		playButton.tag = 103;
+		playButton.autoresizingMask = UIViewAutoresizingFlexibleTopMargin;
+		playButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
+		[playButton setTitle:@"▶ Play Video" forState:UIControlStateNormal];
+		[playButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+		[playButton addTarget:self action:@selector(playFeedVideo:) forControlEvents:UIControlEventTouchUpInside];
+		[cell.contentView addSubview:playButton];
 	}
 	NSDictionary *item = self.feedItems[indexPath.row];
 	((UILabel *)[cell.contentView viewWithTag:101]).text = item[@"username"] ?: @"";
 	((UILabel *)[cell.contentView viewWithTag:102]).text = item[@"caption"] ?: @"";
 	UIImageView *photo = (UIImageView *)[cell.contentView viewWithTag:100];
+	UIButton *playButton = (UIButton *)[cell.contentView viewWithTag:103];
+	playButton.hidden = ![item[@"media_type"] isEqualToString:@"video"] || [item[@"video_url"] length] == 0;
+	playButton.tag = indexPath.row;
 	photo.image = nil;
 	photo.accessibilityIdentifier = item[@"image_url"];
 	[APIClient loadImageAtURL:item[@"image_url"] completion:^(UIImage *image) {
@@ -158,6 +204,26 @@
 	}];
 	cell.selectionStyle = UITableViewCellSelectionStyleNone;
 	return cell;
+}
+
+- (void)playFeedVideo:(UIButton *)button
+{
+	if (button.tag >= [self.feedItems count]) return;
+	NSDictionary *item = self.feedItems[button.tag];
+	NSString *videoURL = item[@"video_url"];
+	if ([videoURL length] == 0) return;
+	self.movieController = [[MPMoviePlayerViewController alloc] initWithContentURL:[NSURL URLWithString:videoURL]];
+	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(moviePlaybackFinished:)
+		name:MPMoviePlayerPlaybackDidFinishNotification object:self.movieController.moviePlayer];
+	[self presentMoviePlayerViewControllerAnimated:self.movieController];
+}
+
+- (void)moviePlaybackFinished:(NSNotification *)notification
+{
+	[[NSNotificationCenter defaultCenter] removeObserver:self
+		name:MPMoviePlayerPlaybackDidFinishNotification object:notification.object];
+	[self dismissMoviePlayerViewControllerAnimated];
+	self.movieController = nil;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
